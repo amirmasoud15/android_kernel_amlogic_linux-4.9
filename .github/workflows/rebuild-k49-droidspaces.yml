@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish the successful raw Image and DTB as a GitHub Release
+        description: Publish the successful raw Image and both DTBs as a GitHub Release
         required: false
         type: boolean
         default: false
@@ -15,6 +15,7 @@ on:
       - 'arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dts'
       - 'arch/arm64/configs/gxlx2_p291_2g_defconfig'
       - 'scripts/gxlx2_p291_droidspaces_report.py'
+      - 'scripts/gxlx2_p291_minimal_dtb.py'
       - '.github/workflows/rebuild-k49-droidspaces.yml'
 
 permissions:
@@ -82,6 +83,7 @@ jobs:
           scripts/config --file "$OUT/.config" \
             --set-val PANIC_TIMEOUT 0 \
             --enable ARM64_VA_BITS_39 \
+            --enable AMLOGIC_WDT_MESON \
             --disable AMLOGIC_WDT_MESON_V3 \
             --enable AMLOGIC_SEC \
             --enable FB \
@@ -93,6 +95,7 @@ jobs:
             --enable AMLOGIC_MEDIA_FB_OSD2_CURSOR \
             --enable USB \
             --enable USB_DWC2 \
+            --enable USB_DWC3 \
             --enable NAMESPACES \
             --enable USER_NS \
             --enable PID_NS \
@@ -118,11 +121,11 @@ jobs:
             NAMESPACES USER_NS PID_NS NET_NS OVERLAY_FS VETH BRIDGE CGROUP_PIDS \
             ANDROID_BINDER_IPC ASHMEM STMMAC_ETH DWMAC_MESON REALTEK_PHY \
             BLK_DEV_INITRD RD_GZIP USB_STORAGE BLK_DEV_SD VFAT_FS \
-            AMLOGIC_SERIAL_MESON_CONSOLE FB FB_SIMPLE USB USB_DWC2 \
+            AMLOGIC_SERIAL_MESON_CONSOLE FB FB_SIMPLE USB USB_DWC2 USB_DWC3 \
             AMLOGIC_MEDIA_FB AMLOGIC_MEDIA_FB_OSD_SYNC_FENCE \
             AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA AMLOGIC_MEDIA_FB_OSD2_ENABLE \
-            AMLOGIC_MEDIA_FB_OSD2_CURSOR AMLOGIC_SEC \
-            ARM64_VA_BITS_39
+            AMLOGIC_MEDIA_FB_OSD2_CURSOR AMLOGIC_SEC AMLOGIC_DEBUG_LOCKUP \
+            AMLOGIC_WDT_MESON ARM64_VA_BITS_39
           do
             value=$(scripts/config --file "$OUT/.config" --state "$symbol")
             if [ "$value" != y ]; then
@@ -131,11 +134,12 @@ jobs:
             fi
           done
           test "$(scripts/config --file "$OUT/.config" --state PANIC_TIMEOUT)" = 0
+          test "$(scripts/config --file "$OUT/.config" --state AMLOGIC_WDT_MESON)" = y
           test "$(scripts/config --file "$OUT/.config" --state AMLOGIC_WDT_MESON_V3)" = n
           test "$(scripts/config --file "$OUT/.config" --state ARM64_VA_BITS)" = 39
           echo "MESON_GXBB_WATCHDOG=$(scripts/config --file "$OUT/.config" --state MESON_GXBB_WATCHDOG)"
 
-      - name: Build uncompressed Image and target DTB
+      - name: Build Image, full DTB, and minimal bring-up DTB
         shell: bash
         run: |
           set -euo pipefail
@@ -144,6 +148,20 @@ jobs:
           if make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
               -j"$(nproc)" Image gxlx2_p291_2g.dtb >"$build_log" 2>&1; then
             tail -n 40 "$build_log"
+            minimal_log="$OUT/minimal-dtb.log"
+            if python3 scripts/gxlx2_p291_minimal_dtb.py \
+                --dtc "$OUT/scripts/dtc/dtc" \
+                --input-dtb "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dtb" \
+                --output-dtb "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g-minimal.dtb" \
+                >"$minimal_log" 2>&1; then
+              cat "$minimal_log"
+            else
+              status=$?
+              cat "$minimal_log" | tee -a "$GITHUB_STEP_SUMMARY"
+              details=$(tail -n 30 "$minimal_log" | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+              echo "::error title=Minimal DTB generation failed::${details:0:5000}"
+              exit "$status"
+            fi
           else
             status=$?
             diagnostics=$(grep -inE -B2 -A2 \
@@ -169,12 +187,14 @@ jobs:
             exit "$status"
           fi
 
-      - name: Preserve failed Kbuild log
+      - name: Preserve failed build diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: p291-droidspaces-build-log-${{ github.sha }}
-          path: out/build.log
+          name: p291-droidspaces-build-diagnostics-${{ github.sha }}
+          path: |
+            out/build.log
+            out/minimal-dtb.log
           if-no-files-found: warn
           compression-level: 9
 
@@ -186,18 +206,21 @@ jobs:
           cp "$OUT/arch/arm64/boot/Image" "$OUT/artifacts/Image"
           cp "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dtb" \
             "$OUT/artifacts/gxlx2_p291_2g.dtb"
+          cp "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g-minimal.dtb" \
+            "$OUT/artifacts/gxlx2_p291_2g-minimal.dtb"
           cp "$OUT/.config" "$OUT/artifacts/.config"
           python3 scripts/gxlx2_p291_droidspaces_report.py \
             --build-dir "$OUT" \
+            --minimal-dtb "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g-minimal.dtb" \
             --report "$OUT/artifacts/build_report.txt" \
             --compiler "${CROSS_COMPILE}gcc" \
             --source-root "$GITHUB_WORKSPACE"
           (
             cd "$OUT/artifacts"
-            sha256sum Image gxlx2_p291_2g.dtb .config build_report.txt > SHA256SUMS
+            sha256sum Image gxlx2_p291_2g.dtb gxlx2_p291_2g-minimal.dtb .config build_report.txt > SHA256SUMS
             sha256sum --check SHA256SUMS
           )
-          cat "$OUT/artifacts/build_report.txt"
+          cat "$OUT/artifacts/build_report.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload raw U-Boot build artifacts
         uses: actions/upload-artifact@v4
@@ -206,6 +229,7 @@ jobs:
           path: |
             out/artifacts/Image
             out/artifacts/gxlx2_p291_2g.dtb
+            out/artifacts/gxlx2_p291_2g-minimal.dtb
             out/artifacts/.config
             out/artifacts/build_report.txt
             out/artifacts/SHA256SUMS
@@ -241,6 +265,7 @@ jobs:
           assets=(
             release-artifacts/Image
             release-artifacts/gxlx2_p291_2g.dtb
+            release-artifacts/gxlx2_p291_2g-minimal.dtb
             release-artifacts/.config
             release-artifacts/build_report.txt
             release-artifacts/SHA256SUMS
@@ -256,15 +281,18 @@ jobs:
           (S905L3b, 2 GiB RAM), targeting Android 10 / LineageOS 17.1 and
           Droidspaces container support.
 
-          The release contains the raw U-Boot `Image` and P291 DTB; it is not
-          an Android `boot.img`. The build report documents the requested
-          configuration audit, the ARM64 Image header, and the updated
-          no-map memory reservations. `SHA256SUMS` covers all four payload
-          files; verify with `sha256sum -c SHA256SUMS`.
+          The release contains the raw U-Boot `Image`, full P291 DTB, and an
+          ultra-minimal bring-up DTB; it is not an Android `boot.img`. The
+          minimal DTB enables only the documented boot-critical hardware,
+          preserves the complete reserved-memory layout, and does not guarantee
+          reaching `/init` on physical hardware. The build report documents
+          both DTBs, node statuses, config, and Image header.
+          `SHA256SUMS` covers all five payload files; verify with
+          `sha256sum -c SHA256SUMS`.
 
           Suggested U-Boot placement (not tested on physical hardware):
           - Kernel Image: `0x01880000`
-          - DTB: `0x0f000000`
+          - DTB (full or minimal, choose one): `0x0f000000`
           - Optional initrd: `0x09000000`, up to 96 MiB.
 
           Without an initrd, load the kernel and DTB to those addresses and run:
@@ -287,9 +315,9 @@ jobs:
               --notes-file release-notes.md
           fi
           actual=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
-          expected=$(printf '%s\n' '.config' 'Image' 'SHA256SUMS' 'build_report.txt' 'gxlx2_p291_2g.dtb' | sort)
+          expected=$(printf '%s\n' '.config' 'Image' 'SHA256SUMS' 'build_report.txt' 'gxlx2_p291_2g.dtb' 'gxlx2_p291_2g-minimal.dtb' | sort)
           if [ "$actual" != "$expected" ]; then
-            echo "::error title=Unexpected release assets::Expected exactly five assets, found: $actual"
+            echo "::error title=Unexpected release assets::Expected exactly six assets, found: $actual"
             exit 1
           fi
           printf 'Published release %s with these assets:\n%s\n' "$tag" "$actual"

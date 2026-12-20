@@ -11,12 +11,18 @@ import struct
 import subprocess
 import sys
 
+from gxlx2_p291_minimal_dtb import (
+    MINIMAL_STATUS_OKAY_PATHS,
+    REQUIRED_DISABLED_PATHS,
+)
+
 EXPECTED_GCC_VERSION = "7.5.0"
 EXPECTED_TOOLCHAIN_COMMIT = "d3a48c60798ff4bcb3c8c13db9b282c25979141f"
 EXPECTED_KERNEL_RELEASE = "4.9.337"
 EXPECTED_TEXT_OFFSET = 0x01080000
 EXPECTED_IMAGE_FLAGS = 0xA
 EXPECTED_USABLE_MEMORY = (0x00100000, 0x7FF00000)
+EXPECTED_RAMOOPS_REGION = (0x07400000, 0x00100000)
 
 REQUIRED_Y_SYMBOLS = [
     "NAMESPACES",
@@ -42,12 +48,14 @@ REQUIRED_Y_SYMBOLS = [
     "FB_SIMPLE",
     "USB",
     "USB_DWC2",
+    "USB_DWC3",
     "AMLOGIC_MEDIA_FB",
     "AMLOGIC_MEDIA_FB_OSD_SYNC_FENCE",
     "AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA",
     "AMLOGIC_MEDIA_FB_OSD2_ENABLE",
     "AMLOGIC_MEDIA_FB_OSD2_CURSOR",
     "AMLOGIC_SEC",
+    "AMLOGIC_DEBUG_LOCKUP",
     "ARM64_VA_BITS_39",
 ]
 
@@ -211,6 +219,23 @@ def require_node(nodes: dict[str, dict[str, bytes]], path: str) -> dict[str, byt
         raise SystemExit(f"DTB is missing required node {path}") from exc
 
 
+def verify_stdout_uart(nodes: dict[str, dict[str, bytes]]) -> str:
+    chosen_path = "/chosen"
+    chosen = require_node(nodes, chosen_path)
+    stdout_path = single_string(chosen, "stdout-path", chosen_path)
+    if stdout_path != "serial0:115200n8":
+        raise SystemExit(f"unexpected /chosen/stdout-path: {stdout_path!r}")
+    aliases = require_node(nodes, "/aliases")
+    uart_path = single_string(aliases, "serial0", "/aliases")
+    expected_uart = "/soc/aobus@c8100000/serial@4c0"
+    if uart_path != expected_uart:
+        raise SystemExit(f"serial0 alias points to {uart_path!r}, not AO UART {expected_uart}")
+    uart = require_node(nodes, uart_path)
+    if single_string(uart, "status", uart_path) != "okay":
+        raise SystemExit("the AO UART used for stdout is not status=okay")
+    return stdout_path
+
+
 def verify_dtb(dtb: bytes) -> tuple[list[str], tuple[int, int], tuple[int, int]]:
     nodes = parse_fdt(dtb)
     root = require_node(nodes, "/")
@@ -260,6 +285,16 @@ def verify_dtb(dtb: bytes) -> tuple[list[str], tuple[int, int], tuple[int, int]]
     if cells(secmon, "alloc-ranges", secmon_path) != (0x10400000, 0x00400000):
         raise SystemExit(f"{secmon_path}: CMA pool overlaps fixed no-map memory")
 
+    ramoops_path = "/reserved-memory/ramoops@0x07400000"
+    ramoops = require_node(nodes, ramoops_path)
+    if "ramoops" not in string_list(ramoops, "compatible", ramoops_path):
+        raise SystemExit(f"{ramoops_path}: expected ramoops compatible")
+    if cells(ramoops, "reg", ramoops_path) != EXPECTED_RAMOOPS_REGION:
+        raise SystemExit(f"{ramoops_path}: unexpected persistent-console range")
+    ramoops_status = ramoops.get("status")
+    if ramoops_status is not None and ramoops_status.rstrip(b"\0") != b"okay":
+        raise SystemExit(f"{ramoops_path}: ramoops must remain enabled")
+
     watchdog_path = "/watchdog@0xffd0f0d0"
     watchdog = require_node(nodes, watchdog_path)
     if single_string(watchdog, "status", watchdog_path) != "disabled":
@@ -278,6 +313,126 @@ def verify_dtb(dtb: bytes) -> tuple[list[str], tuple[int, int], tuple[int, int]]
     return pinctrl_names, usable, (0x10400000, 0x00400000)
 
 
+def verify_memory_layout(full_dtb: bytes, minimal_dtb: bytes) -> None:
+    """Require an identical memory node/reservation subtree and semantics."""
+    full_nodes = parse_fdt(full_dtb)
+    minimal_nodes = parse_fdt(minimal_dtb)
+    memory_paths = {
+        path for path in full_nodes
+        if path == "/"
+        or path == "/memory@00000000"
+        or path == "/reserved-memory"
+        or path.startswith("/reserved-memory/")
+    }
+    minimal_paths = {
+        path for path in minimal_nodes
+        if path == "/"
+        or path == "/memory@00000000"
+        or path == "/reserved-memory"
+        or path.startswith("/reserved-memory/")
+    }
+    if memory_paths != minimal_paths:
+        missing = sorted(memory_paths - minimal_paths)
+        extra = sorted(minimal_paths - memory_paths)
+        raise SystemExit(
+            f"minimal DTB changes the root/memory/reserved-memory node set: missing={missing}, extra={extra}"
+        )
+
+    for path in sorted(memory_paths):
+        original = full_nodes[path]
+        minimal = minimal_nodes[path]
+        property_names = (set(original) | set(minimal)) - {"status"}
+        for name in sorted(property_names):
+            if original.get(name) != minimal.get(name):
+                raise SystemExit(
+                    f"minimal DTB changes {path}:{name}; RAM/reserved-memory layout must be identical"
+                )
+
+        original_status = original.get("status")
+        minimal_status = minimal.get("status")
+
+        def is_available(value: bytes | None, node_path: str) -> bool:
+            if value is None or value.rstrip(b"\0") in (b"okay", b"ok"):
+                return True
+            if value.rstrip(b"\0") == b"disabled":
+                return False
+            raise SystemExit(f"{node_path}: unsupported reserved-memory status {value!r}")
+
+        if is_available(original_status, path) != is_available(minimal_status, path):
+            raise SystemExit(
+                f"minimal DTB changes whether {path} reserves memory; preserve source status"
+            )
+
+
+def verify_minimal_dtb(
+    dtb: bytes, full_dtb: bytes
+) -> tuple[list[str], list[str]]:
+    verify_dtb(dtb)
+    verify_memory_layout(full_dtb, dtb)
+    nodes = parse_fdt(dtb)
+    verify_stdout_uart(nodes)
+    for path in MINIMAL_STATUS_OKAY_PATHS:
+        node = require_node(nodes, path)
+        if single_string(node, "status", path) != "okay":
+            raise SystemExit(f"minimal DTB: {path} must have status=okay")
+
+    for path, node in nodes.items():
+        status = node.get("status")
+        if status is not None:
+            value = single_string(node, "status", path)
+            if value not in ("okay", "disabled"):
+                raise SystemExit(f"minimal DTB: unsupported status={value!r} in {path}")
+            if (
+                value == "okay"
+                and path not in MINIMAL_STATUS_OKAY_PATHS
+                and not path.startswith("/reserved-memory/")
+            ):
+                raise SystemExit(f"minimal DTB: unexpected active node {path}")
+        if path.startswith("/reserved-memory/"):
+            # These nodes describe RAM reservations, not probeable hardware.
+            # Their paths, properties, and availability were compared to the
+            # full DTB above and must remain untouched.
+            continue
+        if path != "/" and "compatible" in node:
+            expected = "okay" if path in MINIMAL_STATUS_OKAY_PATHS else "disabled"
+            if status is None or single_string(node, "status", path) != expected:
+                raise SystemExit(
+                    f"minimal DTB: device node {path} must have status={expected}"
+                )
+
+    for path in REQUIRED_DISABLED_PATHS:
+        if path in nodes and single_string(nodes[path], "status", path) != "disabled":
+            raise SystemExit(f"minimal DTB: non-essential node {path} is not disabled")
+
+    cpus_path = "/cpus"
+    cpus = require_node(nodes, cpus_path)
+    cpu_paths = [f"{cpus_path}/cpu@{index}" for index in range(4)]
+    for index, path in enumerate(cpu_paths):
+        cpu = require_node(nodes, path)
+        if "arm,cortex-a53" not in string_list(cpu, "compatible", path):
+            raise SystemExit(f"minimal DTB: {path} is not a Cortex-A53")
+        if cells(cpu, "reg", path) != (index,):
+            raise SystemExit(f"minimal DTB: unexpected CPU register id in {path}")
+        if single_string(cpu, "enable-method", path) != "psci":
+            raise SystemExit(f"minimal DTB: {path} does not use PSCI")
+    if single_string(require_node(nodes, "/psci"), "method", "/psci") != "smc":
+        raise SystemExit("minimal DTB: PSCI method must be smc")
+    gic_path = "/interrupt-controller@2c001000"
+    gic = require_node(nodes, gic_path)
+    if "interrupt-controller" not in gic or gic["interrupt-controller"]:
+        raise SystemExit("minimal DTB: GIC interrupt-controller property is missing")
+
+    okay = sorted(
+        path for path, node in nodes.items()
+        if node.get("status") == b"okay\0"
+    )
+    disabled = sorted(
+        path for path, node in nodes.items()
+        if node.get("status") == b"disabled\0"
+    )
+    return okay, disabled
+
+
 def require_value(config: dict[str, str], symbol: str, expected: str) -> None:
     actual = config.get(symbol, "unset")
     if actual != expected:
@@ -291,6 +446,7 @@ def verify_config(config: dict[str, str]) -> list[tuple[str, str]]:
         require_value(config, symbol, "y")
     require_value(config, "PANIC_TIMEOUT", "0")
     require_value(config, "ARM64_VA_BITS", "39")
+    require_value(config, "AMLOGIC_WDT_MESON", "y")
     if config.get("AMLOGIC_WDT_MESON_V3", "n") not in ("n", "unset"):
         raise SystemExit("CONFIG_AMLOGIC_WDT_MESON_V3 must be disabled")
     for symbol in SEC_MON_LINK_USERS:
@@ -319,6 +475,7 @@ def main() -> int:
     parser.add_argument("--build-dir", required=True, type=pathlib.Path)
     parser.add_argument("--report", required=True, type=pathlib.Path)
     parser.add_argument("--compiler", required=True, help="AArch64 GCC executable")
+    parser.add_argument("--minimal-dtb", type=pathlib.Path)
     parser.add_argument("--source-root", type=pathlib.Path, default=pathlib.Path.cwd())
     args = parser.parse_args()
 
@@ -326,14 +483,18 @@ def main() -> int:
     source = args.source_root.resolve()
     image_path = build / "arch/arm64/boot/Image"
     dtb_path = build / "arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dtb"
+    minimal_dtb_path = args.minimal_dtb.resolve() if args.minimal_dtb else (
+        build / "arch/arm64/boot/dts/amlogic/gxlx2_p291_2g-minimal.dtb"
+    )
     config_path = build / ".config"
     release_path = build / "include/config/kernel.release"
-    for path in (image_path, dtb_path, config_path, release_path):
+    for path in (image_path, dtb_path, minimal_dtb_path, config_path, release_path):
         if not path.is_file() or not path.stat().st_size:
             raise SystemExit(f"missing or empty build output: {path}")
 
     image = image_path.read_bytes()
     dtb = dtb_path.read_bytes()
+    minimal_dtb = minimal_dtb_path.read_bytes()
     config = parse_config(config_path)
     if image.startswith(b"\x1f\x8b"):
         raise SystemExit("Image is gzip-compressed; expected a raw ARM64 Image")
@@ -356,6 +517,7 @@ def main() -> int:
         raise SystemExit(f"unexpected ARM64 Image flags: 0x{flags:x}")
 
     pinctrl_names, usable_memory, secmon_pool = verify_dtb(dtb)
+    minimal_okay_paths, minimal_disabled_paths = verify_minimal_dtb(minimal_dtb, dtb)
     config_audit = verify_config(config)
 
     compiler = pathlib.Path(args.compiler)
@@ -377,8 +539,11 @@ def main() -> int:
     dtb_addr = 0x0F000000
     dtb_size = struct.unpack_from(">I", dtb, 4)[0]
     dtb_end = dtb_addr + dtb_size
+    minimal_dtb_size = struct.unpack_from(">I", minimal_dtb, 4)[0]
     if dtb_size != len(dtb) or dtb_size >= 0x200000:
         raise SystemExit("target DTB size is invalid or exceeds the ARM64 2 MiB limit")
+    if minimal_dtb_size != len(minimal_dtb) or minimal_dtb_size >= 0x200000:
+        raise SystemExit("minimal DTB size is invalid or exceeds the ARM64 2 MiB limit")
     if not (usable_base <= kernel_addr < kernel_end <= usable_end):
         raise SystemExit("selected kernel range is outside linux,usable-memory")
     if kernel_base % 0x200000 or kernel_end >= 0x05000000:
@@ -398,6 +563,8 @@ def main() -> int:
         no_map_lines.append(
             f"  {path}: 0x{base:08x}-0x{base + size:08x} (exclusive end), no-map"
         )
+    minimal_okay_lines = [f"  {path}" for path in minimal_okay_paths]
+    minimal_disabled_lines = [f"  {path}" for path in minimal_disabled_paths]
 
     lines = [
         "ARM64 GXLX2 P291 / MBH-M302A Android 10 + Droidspaces build report",
@@ -407,7 +574,7 @@ def main() -> int:
         f"Kernel release: {kernel_release}",
         "Target: MBH-M302A / Meson GXLX2 P291 / S905L3b, 2 GiB RAM",
         "Use case: Android 10 / LineageOS 17.1 plus Droidspaces container support",
-        "Build result: PASS — raw ARM64 Image and updated P291 DTB built with Kbuild.",
+        "Build result: PASS — raw ARM64 Image, full P291 DTB, and minimal bring-up DTB validated.",
         "Boot format: raw Image + raw DTB for U-Boot booti; this is not an Android boot.img.",
         f"Compiler: {compiler_short}",
         f"Compiler version: {gcc_version}",
@@ -426,28 +593,47 @@ def main() -> int:
         f"  File: {dtb_path.name} ({dtb_size} bytes)",
         f"  SHA-256: {sha256(dtb)}",
         "  Board ID: gxlx2_p291_2g",
+        "",
+        "Minimal bring-up DTB:",
+        f"  File: {minimal_dtb_path.name} ({minimal_dtb_size} bytes)",
+        f"  SHA-256: {sha256(minimal_dtb)}",
+        "  /chosen/stdout-path: serial0:115200n8 -> /soc/aobus@c8100000/serial@4c0",
+        "  All 4 Cortex-A53 cores and PSCI method=smc verified; Ethernet internal_phy=1 and internal_eth_pins verified.",
+        f"  Explicit status=okay nodes ({len(minimal_okay_paths)}):",
+        *minimal_okay_lines,
+        f"  Explicit status=disabled nodes ({len(minimal_disabled_paths)}):",
+        *minimal_disabled_lines,
+        "  The minimal profile disables all other compatible hardware devices but preserves every reserved-memory node, property, range, and reservation state from the full DTB; it is a bring-up aid, not a guarantee of boot or /init on hardware.",
+        "  Literal /vout2, /sound, and /ts nodes are absent from the source DTB; corresponding existing display/audio/DVB devices are disabled where present.",
+        "",
+        "Full and minimal DTBs preserve the same board memory map:",
         f"  linux,usable-memory: base 0x{usable_base:08x}, size 0x{usable_size:08x}, end 0x{usable_end:08x} (exclusive)",
         "  Fixed firmware/secure no-map reservations:",
         *no_map_lines,
+        "  ramoops: 0x07400000-0x07500000 (exclusive end), status=okay in minimal DTB.",
         f"  Amlogic secmon CMA: reusable 4 MiB at allocation range 0x{secmon_pool[0]:08x}-0x{secmon_pool[0] + secmon_pool[1]:08x}; kept outside the fixed 0x10000000 no-map region.",
+        "  The complete /reserved-memory subtree is compared across both DTBs; all non-status properties are identical and each reservation remains equally available to the kernel.",
         "  linux,secos is active and no-map (0x05300000-0x07300000).",
         "  The fixed reservations were cross-checked against the M302A/S905L3b reference FDT; the output intentionally differs from the old byte-identical Android DTB.",
         "",
         "Recommended U-Boot placement for 2 GiB RAM (not hardware-tested):",
         f"  Kernel Image: 0x{kernel_addr:08x}-0x{kernel_end:08x} (exclusive end; 2 MiB-aligned base 0x{kernel_base:08x} + text_offset)",
         f"  Optional initrd: 0x{initrd_addr:08x}, maximum 0x{initrd_max_size:08x} bytes (96 MiB)",
-        f"  DTB: 0x{dtb_addr:08x}-0x{dtb_end:08x} (exclusive end)",
+        f"  DTB (choose full or minimal): 0x{dtb_addr:08x}-0x{dtb_end:08x} (full DTB exclusive end; minimal DTB is also below the 2 MiB limit)",
         "  Example without initrd: booti 0x01880000 - 0x0f000000",
         "  With an initrd, load it at 0x09000000 (<= 96 MiB) and pass its exact size to booti.",
         "",
         "Watchdog and display/USB configuration:",
         f"  CONFIG_PANIC_TIMEOUT=0",
+        f"  CONFIG_AMLOGIC_DEBUG_LOCKUP={config.get('AMLOGIC_DEBUG_LOCKUP', 'n')} (enabled; its debugfs lockup handlers directly reference aml_wdt_disable_dbg)",
+        f"  CONFIG_AMLOGIC_WDT_MESON={config.get('AMLOGIC_WDT_MESON', 'n')} (kept built for that link dependency; the disabled P291 watchdog DT node prevents probe)",
         f"  CONFIG_AMLOGIC_WDT_MESON_V3={config.get('AMLOGIC_WDT_MESON_V3', 'n')} (disabled)",
         f"  CONFIG_MESON_GXBB_WATCHDOG={config.get('MESON_GXBB_WATCHDOG', 'n')} (reported; not forced on)",
-        "  DT node /watchdog@0xffd0f0d0 has status=\"disabled\".",
+        "  DT node /watchdog@0xffd0f0d0 has status=\"disabled\"; it will not probe from this tree.",
+        "  The disabled node also means the driver's reboot notifier is not registered. CI cannot tell whether board firmware leaves the hardware watchdog running, so hardware reboot/panic behavior still needs a board test.",
         "  FB_SIMPLE and the in-tree Amlogic Media FB/OSD symbols are enabled; the legacy vendor OSD driver still needs a compatible userspace/display stack to present HDMI output.",
         "  CONFIG_AMLOGIC_MEDIA_FB_EXT is intentionally disabled: its legacy osd_ext source requires drivers/staging/android/sw_sync.h and sync.h, which are absent from this source tree. The primary OSD and its in-tree sync-fence support remain enabled.",
-        "  USB_DWC2 is built in. The board's existing USB DT description remains unchanged; this is a config/build result, not a hardware test.",
+        "  USB_DWC2 and USB_DWC3 are built in. The full DTB keeps its original USB layout; the minimal DTB keeps DWC3 and its USB2/USB3 PHYs.",
         "",
         "Ethernet:",
         "  The P291 DT remains configured for internal_phy=1 and AMLOGIC_ETH_PRIVE.",
