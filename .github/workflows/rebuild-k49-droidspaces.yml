@@ -137,9 +137,21 @@ jobs:
           echo "MESON_GXBB_WATCHDOG=$(scripts/config --file "$OUT/.config" --state MESON_GXBB_WATCHDOG)"
 
       - name: Build uncompressed Image and target DTB
+        shell: bash
         run: |
-          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
-            -j"$(nproc)" Image gxlx2_p291_2g.dtb
+          set -euo pipefail
+          mkdir -p "$OUT"
+          build_log="$OUT/build.log"
+          if make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+              -j"$(nproc)" Image gxlx2_p291_2g.dtb >"$build_log" 2>&1; then
+            tail -n 40 "$build_log"
+          else
+            status=$?
+            tail -n 80 "$build_log" | tee -a "$GITHUB_STEP_SUMMARY"
+            details=$(tail -n 20 "$build_log" | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+            echo "::error title=Kbuild failed::${details:0:5000}"
+            exit "$status"
+          fi
 
       - name: Verify outputs and write the build report
         shell: bash
