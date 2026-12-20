@@ -168,7 +168,25 @@ jobs:
       - name: Create the versioned release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          for asset in \
+            release-artifacts/Image \
+            release-artifacts/gxlx2_p291_2g.dtb \
+            release-artifacts/.config \
+            release-artifacts/build_report.txt \
+            release-artifacts/SHA256SUMS
+          do
+            if [ ! -s "$asset" ]; then
+              echo "::error title=Missing release asset::$asset"
+              exit 1
+            fi
+          done
+          command -v gh >/dev/null || {
+            echo "::error title=Missing GitHub CLI::gh is unavailable on this runner"
+            exit 1
+          }
           cat > release-notes.md <<'EOF'
           Linux 4.9.337 ARM64 for the Amlogic GXLX2 P291 / MBH-M302A
           (S905L3b, 2 GiB RAM), targeting Android 10 / LineageOS 17.1.
@@ -193,7 +211,7 @@ jobs:
           The source tree does not contain the Mali-450 Utgard or MT7668
           driver sources, so modules for those devices are not included.
           EOF
-          gh release create \
+          if gh release create \
             v4.9.337-gxlx2-p291-2g-arm64 \
             release-artifacts/Image \
             release-artifacts/gxlx2_p291_2g.dtb \
@@ -202,4 +220,11 @@ jobs:
             release-artifacts/SHA256SUMS \
             --target "$GITHUB_SHA" \
             --title 'Linux 4.9.337 - GXLX2 P291 2GB ARM64' \
-            --notes-file release-notes.md
+            --notes-file release-notes.md > release-create.log 2>&1; then
+            cat release-create.log
+          else
+            status=$?
+            message=$(tr '\n' ' ' < release-create.log)
+            echo "::error title=GitHub release failed::gh release create exited $status: $message"
+            exit "$status"
+          fi
