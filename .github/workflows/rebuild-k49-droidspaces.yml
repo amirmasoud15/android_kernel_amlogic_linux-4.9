@@ -147,11 +147,37 @@ jobs:
             tail -n 40 "$build_log"
           else
             status=$?
-            tail -n 80 "$build_log" | tee -a "$GITHUB_STEP_SUMMARY"
-            details=$(tail -n 20 "$build_log" | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+            diagnostics=$(grep -inE -B2 -A2 \
+              'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+|ERROR:|internal compiler error' \
+              "$build_log" | tail -n 100 || true)
+            {
+              echo '## Kbuild diagnostics'
+              if [ -n "$diagnostics" ]; then
+                printf '```text\n%s\n```\n' "$diagnostics"
+              else
+                echo 'No compiler/linker diagnostic matched; final build output follows.'
+                echo '```text'
+                tail -n 100 "$build_log"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$diagnostics" ]; then
+              details=$(printf '%s' "$diagnostics" | tail -n 60 | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+            else
+              details=$(tail -n 30 "$build_log" | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+            fi
             echo "::error title=Kbuild failed::${details:0:5000}"
             exit "$status"
           fi
+
+      - name: Preserve failed Kbuild log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p291-droidspaces-build-log-${{ github.sha }}
+          path: out/build.log
+          if-no-files-found: warn
+          compression-level: 9
 
       - name: Verify outputs and write the build report
         shell: bash
