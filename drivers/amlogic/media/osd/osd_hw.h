@@ -157,7 +157,7 @@ extern char *osd_get_debug_hw(void);
 extern void enable_rdma(int enable_flag);
 #endif
 
-#ifdef CONFIG_AM_FB_EXT
+#ifdef CONFIG_AMLOGIC_MEDIA_FB_EXT
 extern void osd_ext_clone_pan(u32 index);
 #endif
 extern void osd_set_pxp_mode(u32 mode);

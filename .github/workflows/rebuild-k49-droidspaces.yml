@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish on manual dispatch; target-branch pushes publish automatically
+        description: Publish the successful raw Image and DTB as a GitHub Release
         required: false
         type: boolean
         default: false
@@ -218,9 +218,8 @@ jobs:
   release:
     name: Publish P291 Droidspaces Release
     if: >-
-      github.ref == 'refs/heads/arena/6ff5bd49-android-kernel-amlogic-linux-4' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+      github.event_name == 'workflow_dispatch' && inputs.publish_release &&
+      github.ref == 'refs/heads/arena/6ff5bd49-android-kernel-amlogic-linux-4'
     needs: build
     runs-on: ubuntu-22.04
     permissions:
