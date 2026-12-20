@@ -165,12 +165,13 @@ jobs:
           name: gxlx2-p291-2g-arm64-${{ github.sha }}
           path: release-artifacts
 
-      - name: Create the versioned release
+      - name: Create or update the versioned release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          tag=v4.9.337-gxlx2-p291-2g-arm64
           for asset in \
             release-artifacts/Image \
             release-artifacts/gxlx2_p291_2g.dtb \
@@ -186,6 +187,16 @@ jobs:
           command -v gh >/dev/null || {
             echo "::error title=Missing GitHub CLI::gh is unavailable on this runner"
             exit 1
+          }
+          run_gh() {
+            if "$@" >release-operation.log 2>&1; then
+              cat release-operation.log
+            else
+              status=$?
+              message=$(tr '\n' ' ' < release-operation.log)
+              echo "::error title=GitHub release operation failed::$message"
+              return "$status"
+            fi
           }
           cat > release-notes.md <<'EOF'
           Linux 4.9.337 ARM64 for the Amlogic GXLX2 P291 / MBH-M302A
@@ -207,24 +218,48 @@ jobs:
           booti 0x01880000 - 0x0f000000
           ```
 
-          The release includes `.config`, `build_report.txt`, and `SHA256SUMS`.
-          The source tree does not contain the Mali-450 Utgard or MT7668
-          driver sources, so modules for those devices are not included.
+          Assets include `gxlx2_p291_2g.config`, `build_report.txt`, and
+          `SHA256SUMS`. Verify the downloaded files with
+          `sha256sum -c SHA256SUMS`. The source tree does not contain the
+          Mali-450 Utgard or MT7668 driver sources, so modules for those
+          devices are not included.
           EOF
-          if gh release create \
-            v4.9.337-gxlx2-p291-2g-arm64 \
-            release-artifacts/Image \
-            release-artifacts/gxlx2_p291_2g.dtb \
-            release-artifacts/.config \
-            release-artifacts/build_report.txt \
-            release-artifacts/SHA256SUMS \
-            --target "$GITHUB_SHA" \
-            --title 'Linux 4.9.337 - GXLX2 P291 2GB ARM64' \
-            --notes-file release-notes.md > release-create.log 2>&1; then
-            cat release-create.log
+          if gh release view "$tag" >/dev/null 2>&1; then
+            mkdir -p release-update
+            run_gh gh release download "$tag" --dir release-update
+            if [ -f release-update/default.config ]; then
+              mv release-update/default.config \
+                release-update/gxlx2_p291_2g.config
+            fi
+            (
+              cd release-update
+              sha256sum Image gxlx2_p291_2g.dtb \
+                gxlx2_p291_2g.config build_report.txt > SHA256SUMS
+            )
+            run_gh gh release upload "$tag" \
+              release-update/gxlx2_p291_2g.config \
+              release-update/SHA256SUMS --clobber
+            if [ -f release-update/default.config ]; then
+              run_gh gh release delete-asset "$tag" default.config --yes
+            fi
+            run_gh gh release edit "$tag" \
+              --title 'Linux 4.9.337 - GXLX2 P291 2GB ARM64' \
+              --notes-file release-notes.md
           else
-            status=$?
-            message=$(tr '\n' ' ' < release-create.log)
-            echo "::error title=GitHub release failed::gh release create exited $status: $message"
-            exit "$status"
+            cp release-artifacts/.config \
+              release-artifacts/gxlx2_p291_2g.config
+            (
+              cd release-artifacts
+              sha256sum Image gxlx2_p291_2g.dtb \
+                gxlx2_p291_2g.config build_report.txt > SHA256SUMS
+            )
+            run_gh gh release create "$tag" \
+              release-artifacts/Image \
+              release-artifacts/gxlx2_p291_2g.dtb \
+              release-artifacts/gxlx2_p291_2g.config \
+              release-artifacts/build_report.txt \
+              release-artifacts/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --title 'Linux 4.9.337 - GXLX2 P291 2GB ARM64' \
+              --notes-file release-notes.md
           fi
