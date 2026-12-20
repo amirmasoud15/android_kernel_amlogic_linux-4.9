@@ -86,6 +86,7 @@ dtb-y += gxl_p401_2g.dtb
 dtb-y += gxl_sei210_1g.dtb
 dtb-y += gxl_sei210_2g.dtb
 dtb-y += gxl_skt.dtb
+dtb-y += gxlx2_p291_2g.dtb
 dtb-y += gxm_q200_2g.dtb
 dtb-y += gxm_q200_2g_buildroot.dtb
 dtb-y += gxm_q201_1g.dtb

@@ -28,3 +28,9 @@ Board compatible values:
   - "hardkernel,odroid-c2" (Meson gxbb)
   - "amlogic,p200" (Meson gxbb)
   - "amlogic,p201" (Meson gxbb)
+
+Legacy GXLX Android reference FDTs may contain the vendor-specific compatibles
+"amlogic,meson-gxlx-aobus-pinctrl", "amlogic,meson-gxlx-periphs-pinctrl", and
+"amlogic,gxlx-measure". This kernel tree has no matching GXLX drivers; the
+nodes are retained only when preserving the reference FDT and are not evidence
+of supported pin-controller or measurement functionality.

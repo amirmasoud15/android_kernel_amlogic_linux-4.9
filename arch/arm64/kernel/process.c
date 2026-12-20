@@ -220,7 +220,7 @@ static void show_data(unsigned long addr, int nbytes, const char *name)
 #endif
 #endif
 
-	printk("\n%s: %pS:\n", name, addr);
+	pr_warn("\n%s: %pS:\n", name, (void *)addr);
 
 	/*
 	 * round address down to a 32 bit boundary

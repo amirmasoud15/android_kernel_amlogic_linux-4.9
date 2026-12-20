@@ -69,6 +69,8 @@ Module.symvers
 !.gitignore
 !.mailmap
 !.cocciconfig
+!.github/
+!.github/workflows/
 
 #
 # Generated include files
@@ -118,3 +120,7 @@ all.config
 
 # fetched Android config fragments
 kernel/configs/android-*.cfg
+
+# local build artifacts; CI publishes the requested files separately
+/artifacts/gxlx2-p291-2g-arm64/
+/out/

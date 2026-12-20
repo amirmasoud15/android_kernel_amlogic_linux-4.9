@@ -1,0 +1,144 @@
+name: Build GXLX2 P291 2GB ARM64 kernel
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'arch/arm/**'
+      - 'arch/arm64/**'
+      - 'block/**'
+      - 'crypto/**'
+      - 'drivers/**'
+      - 'fs/**'
+      - 'include/**'
+      - 'init/**'
+      - 'ipc/**'
+      - 'kernel/**'
+      - 'lib/**'
+      - 'mm/**'
+      - 'net/**'
+      - 'security/**'
+      - 'scripts/**'
+      - 'sound/**'
+      - 'virt/**'
+      - 'Makefile'
+      - 'Kconfig'
+      - '.github/workflows/build-gxlx2-p291-2g.yml'
+  pull_request:
+    paths:
+      - 'arch/arm/**'
+      - 'arch/arm64/**'
+      - 'block/**'
+      - 'crypto/**'
+      - 'drivers/**'
+      - 'fs/**'
+      - 'include/**'
+      - 'init/**'
+      - 'ipc/**'
+      - 'kernel/**'
+      - 'lib/**'
+      - 'mm/**'
+      - 'net/**'
+      - 'security/**'
+      - 'scripts/**'
+      - 'sound/**'
+      - 'virt/**'
+      - 'Makefile'
+      - 'Kconfig'
+      - '.github/workflows/build-gxlx2-p291-2g.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gxlx2-p291-2g-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ARM64 Image and matching P291 DTB
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: ${{ github.workspace }}/toolchain/bin/aarch64-linux-gnu-
+      OUT: out
+
+    steps:
+      - name: Check out kernel source
+        uses: actions/checkout@v4
+
+      - name: Check out pinned Linaro GCC 7.5 toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: adithya2306/prebuilts_gcc_linux-x86_aarch64_aarch64-linaro-7
+          ref: d3a48c60798ff4bcb3c8c13db9b282c25979141f
+          path: toolchain
+          sparse-checkout: |
+            bin
+            aarch64-linux-gnu/bin
+            lib/gcc/aarch64-linux-gnu/7.5.0
+            libexec/gcc/aarch64-linux-gnu/7.5.0
+          sparse-checkout-cone-mode: true
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc \
+            bison \
+            build-essential \
+            flex \
+            libelf-dev \
+            libssl-dev
+
+      - name: Verify the selected compiler
+        run: |
+          echo "${GITHUB_WORKSPACE}/toolchain/bin" >> "$GITHUB_PATH"
+          test "$("${CROSS_COMPILE}gcc" -dumpfullversion -dumpversion)" = "7.5.0"
+          "${CROSS_COMPILE}gcc" --version | head -1
+          "${CROSS_COMPILE}ld" --version | head -1
+
+      - name: Configure the Android 10 / Droidspaces kernel
+        run: |
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            gxlx2_p291_2g_defconfig
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            olddefconfig
+
+      - name: Build uncompressed Image and board DTB
+        run: |
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            -j"$(nproc)" Image gxlx2_p291_2g.dtb
+
+      - name: Verify outputs and write the build report
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT/artifacts"
+          cp "$OUT/arch/arm64/boot/Image" "$OUT/artifacts/Image"
+          cp "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dtb" \
+            "$OUT/artifacts/gxlx2_p291_2g.dtb"
+          cp "$OUT/.config" "$OUT/artifacts/.config"
+          python3 scripts/gxlx2_p291_build_report.py \
+            --build-dir "$OUT" \
+            --report "$OUT/artifacts/build_report.txt" \
+            --compiler "${CROSS_COMPILE}gcc" \
+            --source-root "$GITHUB_WORKSPACE"
+          sha256sum \
+            "$OUT/artifacts/Image" \
+            "$OUT/artifacts/gxlx2_p291_2g.dtb" \
+            "$OUT/artifacts/.config" \
+            > "$OUT/artifacts/SHA256SUMS"
+
+      - name: Upload ARM64 build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gxlx2-p291-2g-arm64-${{ github.sha }}
+          path: |
+            out/artifacts/Image
+            out/artifacts/gxlx2_p291_2g.dtb
+            out/artifacts/.config
+            out/artifacts/build_report.txt
+            out/artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
