@@ -91,7 +91,6 @@ jobs:
             --enable AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA \
             --enable AMLOGIC_MEDIA_FB_OSD2_ENABLE \
             --enable AMLOGIC_MEDIA_FB_OSD2_CURSOR \
-            --enable AMLOGIC_MEDIA_FB_EXT \
             --enable USB \
             --enable USB_DWC2 \
             --enable NAMESPACES \
@@ -122,7 +121,7 @@ jobs:
             AMLOGIC_SERIAL_MESON_CONSOLE FB FB_SIMPLE USB USB_DWC2 \
             AMLOGIC_MEDIA_FB AMLOGIC_MEDIA_FB_OSD_SYNC_FENCE \
             AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA AMLOGIC_MEDIA_FB_OSD2_ENABLE \
-            AMLOGIC_MEDIA_FB_OSD2_CURSOR AMLOGIC_MEDIA_FB_EXT AMLOGIC_SEC \
+            AMLOGIC_MEDIA_FB_OSD2_CURSOR AMLOGIC_SEC \
             ARM64_VA_BITS_39
           do
             value=$(scripts/config --file "$OUT/.config" --state "$symbol")

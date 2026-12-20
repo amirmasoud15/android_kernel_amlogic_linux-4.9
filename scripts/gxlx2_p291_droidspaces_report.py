@@ -47,7 +47,6 @@ REQUIRED_Y_SYMBOLS = [
     "AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA",
     "AMLOGIC_MEDIA_FB_OSD2_ENABLE",
     "AMLOGIC_MEDIA_FB_OSD2_CURSOR",
-    "AMLOGIC_MEDIA_FB_EXT",
     "AMLOGIC_SEC",
     "ARM64_VA_BITS_39",
 ]
@@ -301,6 +300,7 @@ def verify_config(config: dict[str, str]) -> list[tuple[str, str]]:
         *REQUIRED_Y_SYMBOLS,
         "ARM64_VA_BITS",
         "AMLOGIC_WDT_MESON_V3",
+        "AMLOGIC_MEDIA_FB_EXT",
         "MESON_GXBB_WATCHDOG",
         "AMLOGIC_WDT_MESON",
         *SEC_MON_LINK_USERS,
@@ -446,6 +446,7 @@ def main() -> int:
         f"  CONFIG_MESON_GXBB_WATCHDOG={config.get('MESON_GXBB_WATCHDOG', 'n')} (reported; not forced on)",
         "  DT node /watchdog@0xffd0f0d0 has status=\"disabled\".",
         "  FB_SIMPLE and the in-tree Amlogic Media FB/OSD symbols are enabled; the legacy vendor OSD driver still needs a compatible userspace/display stack to present HDMI output.",
+        "  CONFIG_AMLOGIC_MEDIA_FB_EXT is intentionally disabled: its legacy osd_ext source requires drivers/staging/android/sw_sync.h and sync.h, which are absent from this source tree. The primary OSD and its in-tree sync-fence support remain enabled.",
         "  USB_DWC2 is built in. The board's existing USB DT description remains unchanged; this is a config/build result, not a hardware test.",
         "",
         "Ethernet:",
