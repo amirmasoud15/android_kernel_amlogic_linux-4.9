@@ -123,13 +123,18 @@ def parse_dts_nodes(lines: list[str]) -> dict[str, dict[str, object]]:
                 "status_line": None,
                 "status": None,
                 "properties": set(),
+                "first_child_line": None,
+                "close_line": None,
             }
+            if stack and stack[-1]["first_child_line"] is None:
+                stack[-1]["first_child_line"] = line_number
             nodes[path] = node
             stack.append(node)
             continue
         if stripped == "};":
             if not stack:
                 raise ValueError(f"unbalanced node close at line {line_number + 1}")
+            stack[-1]["close_line"] = line_number
             stack.pop()
             continue
         if not stack or not stripped or stripped.startswith(("/*", "*", "//")):
@@ -234,8 +239,12 @@ def transform_dts(source: str) -> tuple[str, list[str], list[str]]:
         root = nodes_after.get("/")
         if not root:
             raise ValueError("DTS is missing its root node")
-        open_line = int(root["open_line"])
-        lines[open_line + 1:open_line + 1] = [
+        insert_line = root["first_child_line"]
+        if insert_line is None:
+            insert_line = root["close_line"]
+        if insert_line is None:
+            raise ValueError("DTS root node has no insertion point for /chosen")
+        lines[int(insert_line):int(insert_line)] = [
             "\tchosen {",
             '\t\tstdout-path = "serial0:115200n8";',
             "\t};",
