@@ -2,6 +2,12 @@ name: Build GXLX2 P291 2GB ARM64 kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Create the tagged GitHub release after a successful build
+        required: false
+        type: boolean
+        default: false
   push:
     paths:
       - 'arch/arm/**'
@@ -124,11 +130,10 @@ jobs:
             --report "$OUT/artifacts/build_report.txt" \
             --compiler "${CROSS_COMPILE}gcc" \
             --source-root "$GITHUB_WORKSPACE"
-          sha256sum \
-            "$OUT/artifacts/Image" \
-            "$OUT/artifacts/gxlx2_p291_2g.dtb" \
-            "$OUT/artifacts/.config" \
-            > "$OUT/artifacts/SHA256SUMS"
+          (
+            cd "$OUT/artifacts"
+            sha256sum Image gxlx2_p291_2g.dtb .config > SHA256SUMS
+          )
 
       - name: Upload ARM64 build artifacts
         uses: actions/upload-artifact@v4
@@ -141,4 +146,60 @@ jobs:
             out/artifacts/build_report.txt
             out/artifacts/SHA256SUMS
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 14
+
+  release:
+    name: Publish ARM64 GitHub release
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_release &&
+      github.ref == 'refs/heads/arena/6ff5bd49-android-kernel-amlogic-linux-4'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: gxlx2-p291-2g-arm64-${{ github.sha }}
+          path: release-artifacts
+
+      - name: Create the versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          Linux 4.9.337 ARM64 for the Amlogic GXLX2 P291 / MBH-M302A
+          (S905L3b, 2 GiB RAM), targeting Android 10 / LineageOS 17.1.
+
+          This release contains the raw U-Boot kernel `Image` and matching
+          P291 DTB. It is **not** an Android `boot.img`; no Android ramdisk or
+          boot-image header is included.
+
+          Suggested U-Boot placement is derived from the target DTB memory map
+          and has not been tested on physical hardware:
+          - Kernel: `0x01880000`
+          - DTB: `0x0f000000`
+          - Optional initrd: `0x09000000`, up to 96 MiB.
+
+          With no initrd, after loading both files into those addresses, run:
+
+          ```text
+          booti 0x01880000 - 0x0f000000
+          ```
+
+          The release includes `.config`, `build_report.txt`, and `SHA256SUMS`.
+          The source tree does not contain the Mali-450 Utgard or MT7668
+          driver sources, so modules for those devices are not included.
+          EOF
+          gh release create \
+            v4.9.337-gxlx2-p291-2g-arm64 \
+            release-artifacts/Image \
+            release-artifacts/gxlx2_p291_2g.dtb \
+            release-artifacts/.config \
+            release-artifacts/build_report.txt \
+            release-artifacts/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title 'Linux 4.9.337 - GXLX2 P291 2GB ARM64' \
+            --notes-file release-notes.md
