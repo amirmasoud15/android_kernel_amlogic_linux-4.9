@@ -347,7 +347,7 @@
 
 	watchdog@0xffd0f0d0 {
 		compatible = "amlogic, meson-wdt";
-		status = "okay";
+		status = "disabled";
 		default_timeout = <0xa>;
 		reset_watchdog_method = <0x1>;
 		reset_watchdog_time = <0x2>;
@@ -1960,6 +1960,22 @@
 		#size-cells = <0x1>;
 		ranges;
 
+		/* M302A fixed firmware and secure-monitor no-map ranges. */
+		hwrom@0 {
+			reg = <0x0 0x1000000>;
+			no-map;
+		};
+
+		secmon@5000000 {
+			reg = <0x5000000 0x300000>;
+			no-map;
+		};
+
+		secmon@10000000 {
+			reg = <0x10000000 0x200000>;
+			no-map;
+		};
+
 		ramoops@0x07400000 {
 			compatible = "ramoops";
 			reg = <0x7400000 0x100000>;
@@ -1973,12 +1989,12 @@
 			reusable;
 			size = <0x400000>;
 			alignment = <0x400000>;
-			alloc-ranges = <0x10000000 0x400000>;
+			/* Keep CMA outside the fixed no-map range. */
+			alloc-ranges = <0x10400000 0x400000>;
 			phandle = <0xe>;
 		};
 
 		linux,secos {
-			status = "disable";
 			compatible = "amlogic, aml_secos_memory";
 			reg = <0x5300000 0x2000000>;
 			no-map;
@@ -2634,8 +2650,10 @@
 			0xc1104408 0x4
 		>;
 		interrupts = <0x0 0x8 0x1>;
-		pinctrl-names = "external_eth_pins";
+		/* Match the GXBB driver's internal PHY pinctrl state. */
+		pinctrl-names = "internal_eth_pins", "external_eth_pins";
 		pinctrl-0 = <0x56>;
+		pinctrl-1 = <0x56>;
 		rst_pin-gpios = <0x14 0xe 0x0>;
 		GPIOZ4_pin-gpios = <0x14 0x4 0x0>;
 		GPIOZ5_pin-gpios = <0x14 0x5 0x0>;

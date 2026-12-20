@@ -1,0 +1,258 @@
+name: Rebuild Linux 4.9.337 P291 Android 10 + Droidspaces
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the successful raw Image and DTB as a GitHub Release
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - 'arena/6ff5bd49-android-kernel-amlogic-linux-4'
+    paths:
+      - 'arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dts'
+      - 'arch/arm64/configs/gxlx2_p291_2g_defconfig'
+      - 'scripts/gxlx2_p291_droidspaces_report.py'
+      - '.github/workflows/rebuild-k49-droidspaces.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebuild-k49-droidspaces-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ARM64 Image and P291 DTB
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: ${{ github.workspace }}/toolchain/bin/aarch64-linux-gnu-
+      OUT: out
+
+    steps:
+      - name: Check out kernel source
+        uses: actions/checkout@v4
+
+      - name: Check out pinned Linaro GCC 7.5 toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: adithya2306/prebuilts_gcc_linux-x86_aarch64_aarch64-linaro-7
+          ref: d3a48c60798ff4bcb3c8c13db9b282c25979141f
+          path: toolchain
+          sparse-checkout: |
+            bin
+            aarch64-linux-gnu/bin
+            lib/gcc/aarch64-linux-gnu/7.5.0
+            libexec/gcc/aarch64-linux-gnu/7.5.0
+          sparse-checkout-cone-mode: true
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc \
+            bison \
+            build-essential \
+            flex \
+            libelf-dev \
+            libssl-dev \
+            python3
+
+      - name: Verify the selected compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${GITHUB_WORKSPACE}/toolchain/bin" >> "$GITHUB_PATH"
+          version=$("${CROSS_COMPILE}gcc" -dumpfullversion -dumpversion)
+          test "$version" = "7.5.0"
+          "${CROSS_COMPILE}gcc" --version | head -1
+          "${CROSS_COMPILE}ld" --version | head -1
+
+      - name: Configure Android 10 and Droidspaces options
+        shell: bash
+        run: |
+          set -euo pipefail
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            gxlx2_p291_2g_defconfig
+          scripts/config --file "$OUT/.config" \
+            --set-val PANIC_TIMEOUT 0 \
+            --enable ARM64_VA_BITS_39 \
+            --disable AMLOGIC_WDT_MESON_V3 \
+            --enable AMLOGIC_SEC \
+            --enable FB \
+            --enable FB_SIMPLE \
+            --enable AMLOGIC_MEDIA_FB \
+            --enable AMLOGIC_MEDIA_FB_OSD_SYNC_FENCE \
+            --enable AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA \
+            --enable AMLOGIC_MEDIA_FB_OSD2_ENABLE \
+            --enable AMLOGIC_MEDIA_FB_OSD2_CURSOR \
+            --enable AMLOGIC_MEDIA_FB_EXT \
+            --enable USB \
+            --enable USB_DWC2 \
+            --enable NAMESPACES \
+            --enable USER_NS \
+            --enable PID_NS \
+            --enable NET_NS \
+            --enable OVERLAY_FS \
+            --enable VETH \
+            --enable BRIDGE \
+            --enable CGROUP_PIDS \
+            --enable ANDROID_BINDER_IPC \
+            --enable ASHMEM \
+            --enable STMMAC_ETH \
+            --enable DWMAC_MESON \
+            --enable REALTEK_PHY \
+            --enable BLK_DEV_INITRD \
+            --enable RD_GZIP \
+            --enable USB_STORAGE \
+            --enable BLK_DEV_SD \
+            --enable VFAT_FS \
+            --enable AMLOGIC_SERIAL_MESON_CONSOLE
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            olddefconfig
+          for symbol in \
+            NAMESPACES USER_NS PID_NS NET_NS OVERLAY_FS VETH BRIDGE CGROUP_PIDS \
+            ANDROID_BINDER_IPC ASHMEM STMMAC_ETH DWMAC_MESON REALTEK_PHY \
+            BLK_DEV_INITRD RD_GZIP USB_STORAGE BLK_DEV_SD VFAT_FS \
+            AMLOGIC_SERIAL_MESON_CONSOLE FB FB_SIMPLE USB USB_DWC2 \
+            AMLOGIC_MEDIA_FB AMLOGIC_MEDIA_FB_OSD_SYNC_FENCE \
+            AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA AMLOGIC_MEDIA_FB_OSD2_ENABLE \
+            AMLOGIC_MEDIA_FB_OSD2_CURSOR AMLOGIC_MEDIA_FB_EXT AMLOGIC_SEC \
+            ARM64_VA_BITS_39
+          do
+            value=$(scripts/config --file "$OUT/.config" --state "$symbol")
+            if [ "$value" != y ]; then
+              echo "::error title=Required kernel option missing::CONFIG_${symbol} resolved to ${value}"
+              exit 1
+            fi
+          done
+          test "$(scripts/config --file "$OUT/.config" --state PANIC_TIMEOUT)" = 0
+          test "$(scripts/config --file "$OUT/.config" --state AMLOGIC_WDT_MESON_V3)" = n
+          test "$(scripts/config --file "$OUT/.config" --state ARM64_VA_BITS)" = 39
+          echo "MESON_GXBB_WATCHDOG=$(scripts/config --file "$OUT/.config" --state MESON_GXBB_WATCHDOG)"
+
+      - name: Build uncompressed Image and target DTB
+        run: |
+          make O="$OUT" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" LOCALVERSION= \
+            -j"$(nproc)" Image gxlx2_p291_2g.dtb
+
+      - name: Verify outputs and write the build report
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT/artifacts"
+          cp "$OUT/arch/arm64/boot/Image" "$OUT/artifacts/Image"
+          cp "$OUT/arch/arm64/boot/dts/amlogic/gxlx2_p291_2g.dtb" \
+            "$OUT/artifacts/gxlx2_p291_2g.dtb"
+          cp "$OUT/.config" "$OUT/artifacts/.config"
+          python3 scripts/gxlx2_p291_droidspaces_report.py \
+            --build-dir "$OUT" \
+            --report "$OUT/artifacts/build_report.txt" \
+            --compiler "${CROSS_COMPILE}gcc" \
+            --source-root "$GITHUB_WORKSPACE"
+          (
+            cd "$OUT/artifacts"
+            sha256sum Image gxlx2_p291_2g.dtb .config build_report.txt > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+          cat "$OUT/artifacts/build_report.txt"
+
+      - name: Upload raw U-Boot build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: p291-droidspaces-arm64-${{ github.sha }}
+          path: |
+            out/artifacts/Image
+            out/artifacts/gxlx2_p291_2g.dtb
+            out/artifacts/.config
+            out/artifacts/build_report.txt
+            out/artifacts/SHA256SUMS
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    name: Publish P291 Droidspaces Release
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_release &&
+      github.ref == 'refs/heads/arena/6ff5bd49-android-kernel-amlogic-linux-4'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the verified build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: p291-droidspaces-arm64-${{ github.sha }}
+          path: release-artifacts
+
+      - name: Create or update the versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v4.9.337-gxlx2-p291-2g-droidspaces
+          assets=(
+            release-artifacts/Image
+            release-artifacts/gxlx2_p291_2g.dtb
+            release-artifacts/.config
+            release-artifacts/build_report.txt
+            release-artifacts/SHA256SUMS
+          )
+          for asset in "${assets[@]}"; do
+            if [ ! -s "$asset" ]; then
+              echo "::error title=Missing release asset::$asset"
+              exit 1
+            fi
+          done
+          cat > release-notes.md <<'EOF'
+          Linux 4.9.337 ARM64 for the Amlogic GXLX2 P291 / MBH-M302A
+          (S905L3b, 2 GiB RAM), targeting Android 10 / LineageOS 17.1 and
+          Droidspaces container support.
+
+          The release contains the raw U-Boot `Image` and P291 DTB; it is not
+          an Android `boot.img`. The build report documents the requested
+          configuration audit, the ARM64 Image header, and the updated
+          no-map memory reservations. `SHA256SUMS` covers all four payload
+          files; verify with `sha256sum -c SHA256SUMS`.
+
+          Suggested U-Boot placement (not tested on physical hardware):
+          - Kernel Image: `0x01880000`
+          - DTB: `0x0f000000`
+          - Optional initrd: `0x09000000`, up to 96 MiB.
+
+          Without an initrd, load the kernel and DTB to those addresses and run:
+
+          ```text
+          booti 0x01880000 - 0x0f000000
+          ```
+
+          The exact configuration and caveats are in `build_report.txt`.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" \
+              --title 'Linux 4.9.337 - GXLX2 P291 Droidspaces ARM64' \
+              --notes-file release-notes.md
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title 'Linux 4.9.337 - GXLX2 P291 Droidspaces ARM64' \
+              --notes-file release-notes.md
+          fi
+          actual=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
+          expected=$(printf '%s\n' '.config' 'Image' 'SHA256SUMS' 'build_report.txt' 'gxlx2_p291_2g.dtb' | sort)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error title=Unexpected release assets::Expected exactly five assets, found: $actual"
+            exit 1
+          fi
+          printf 'Published release %s with these assets:\n%s\n' "$tag" "$actual"
