@@ -136,6 +136,21 @@ jobs:
             kernel/arch/arm/boot/zImage-dtb
           if-no-files-found: error
 
+      - name: Ship debug logs to branch
+        if: failure()
+        run: |
+          set -uo pipefail
+          mkdir -p ci-debug
+          cp /tmp/*.log ci-debug/ 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          git add ci-debug 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "ci debug logs (failure run ${{ github.run_id }})"
+            git push origin "HEAD:refs/heads/${{ github.ref_name }}" || true
+          fi
+
   # ------------------------------------------------------------------
   rootfs:
     runs-on: ubuntu-latest
@@ -165,18 +180,20 @@ jobs:
           if [ -z "$QEMU" ]; then QEMU=$(find /usr -name 'qemu-arm-static' 2>/dev/null | head -1); fi
           if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static still not found"; exit 100; fi
           echo "QEMU=$QEMU" >> "$GITHUB_ENV"
-          sudo update-binfmt --install qemu-arm "$QEMU" \
-            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
-            --mask '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' \
-            --fix-binary yes --priority 100 2>/dev/null || true
-          sudo update-binfmt --enable qemu-arm 2>/dev/null || true
+          # register binfmt the standard way for this image (F flag = works in chroot)
+          docker run --rm --privileged multiarch/qemu-user-static --reset -p yes > /tmp/bf.log 2>&1 \
+            || { tail -8 /tmp/bf.log | sed 's/^/::error:: /'; \
+                 echo "::error::binfmt registration failed"; exit 100; }
+          ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qi "qemu-arm" \
+            || { echo "::error::qemu-arm binfmt entry missing after registration"; exit 100; }
 
       - name: debootstrap bookworm armhf (clean base)
         run: |
           set -euxo pipefail
           sudo debootstrap --arch=armhf --variant=minbase bookworm \
             rootfs http://deb.debian.org/debian > /tmp/debootstrap.log 2>&1 \
-            || { tail -40 /tmp/debootstrap.log | sed 's/^/::error:: /'; exit 100; }
+            || { echo "::error::debootstrap failed, log tail:"; \
+                 tail -8 /tmp/debootstrap.log | sed 's/^/::error:: /'; exit 100; }
 
       - name: Install XFCE desktop + device packages
         run: |
@@ -203,7 +220,8 @@ jobs:
             apt-get clean
             rm -rf /var/lib/apt/lists/*
           ' > /tmp/chroot.log 2>&1 \
-          || { tail -60 /tmp/chroot.log | sed 's/^/::error:: /'; exit 100; }
+          || { echo "::error::chroot install failed, log tail:"; \
+               tail -8 /tmp/chroot.log | sed 's/^/::error:: /'; exit 100; }
           sudo umount rootfs/dev/pts || true
           sudo umount rootfs/dev
           sudo umount rootfs/sys
@@ -224,6 +242,21 @@ jobs:
           name: rootfs-parts
           path: parts/rootfs.tar.gz.*
           if-no-files-found: error
+
+      - name: Ship debug logs to branch
+        if: failure()
+        run: |
+          set -uo pipefail
+          mkdir -p ci-debug
+          cp /tmp/*.log ci-debug/ 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          git add ci-debug 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "ci debug logs (failure run ${{ github.run_id }})"
+            git push origin "HEAD:refs/heads/${{ github.ref_name }}" || true
+          fi
 
   # ------------------------------------------------------------------
   package:
