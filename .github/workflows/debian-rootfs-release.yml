@@ -40,15 +40,12 @@ jobs:
           set -euxo pipefail
           for i in 1 2 3; do sudo apt-get update && break || sleep 20; done
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
-            clang-14 lld-14 llvm-14 gcc-arm-linux-gnueabi \
+            clang lld llvm gcc-arm-linux-gnueabi \
             flex bison bc libssl-dev make rsync file python3 zip unzip \
             > /tmp/apt-k.log 2>&1 || { tail -40 /tmp/apt-k.log | sed 's/^/::error:: /'; exit 100; }
-          for t in clang clang++ ld.lld lld llvm-ar llvm-nm llvm-objcopy \
-                   llvm-objdump llvm-readelf llvm-strip llvm-symbolizer; do
-            if [ -x "/usr/bin/$t-14" ]; then sudo ln -sf "/usr/bin/$t-14" "/usr/local/bin/$t"; fi
-          done
           clang --version | head -1
           ld.lld --version | head -1
+          llvm-objcopy --version | head -1
 
       - name: Checkout pinned kernel tree
         uses: actions/checkout@v4
@@ -142,15 +139,31 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
             debootstrap binfmt-support > /tmp/apt-r.log 2>&1 \
             || { tail -40 /tmp/apt-r.log | sed 's/^/::error:: /'; exit 100; }
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
-            qemu-user-static > /tmp/apt-q1.log 2>&1 \
-            || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
-                 qemu-user-binfmt > /tmp/apt-q2.log 2>&1 \
-            || { tail -40 /tmp/apt-q1.log /tmp/apt-q2.log 2>/dev/null | sed 's/^/::error:: /'; exit 100; }
           QEMU=$(command -v qemu-arm-static || true)
+          if [ -z "$QEMU" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
+              qemu-user-static > /tmp/apt-q1.log 2>&1 \
+              || echo "::error::apt install of qemu-user-static failed, trying Ubuntu pool"
+            QEMU=$(command -v qemu-arm-static || true)
+          fi
+          if [ -z "$QEMU" ]; then
+            DEB=$(curl -fsSL https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/ \
+              | grep -o 'qemu-user-static_[^"]*_amd64\.deb' | sort -Vu | tail -1)
+            echo "pool deb: $DEB"
+            curl -fsSL -o /tmp/qemu-user-static.deb \
+              "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/$DEB" \
+              && sudo apt-get install -y /tmp/qemu-user-static.deb > /tmp/apt-q2.log 2>&1 \
+              || { tail -40 /tmp/apt-q2.log 2>/dev/null | sed 's/^/::error:: /'; \
+                   echo "::error::qemu fallback install failed"; exit 100; }
+            QEMU=$(command -v qemu-arm-static || true)
+          fi
           if [ -z "$QEMU" ]; then QEMU=$(find /usr -name 'qemu-arm-static' 2>/dev/null | head -1); fi
-          if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static not found"; exit 100; fi
+          if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static still not found"; exit 100; fi
           echo "QEMU=$QEMU" >> "$GITHUB_ENV"
+          sudo update-binfmt --install qemu-arm "$QEMU" \
+            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+            --mask '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' \
+            --fix-binary yes --priority 100 2>/dev/null || true
           sudo update-binfmt --enable qemu-arm 2>/dev/null || true
 
       - name: debootstrap bookworm armhf (clean base)
