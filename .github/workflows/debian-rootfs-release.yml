@@ -75,17 +75,21 @@ jobs:
           set -euxo pipefail
           export PATH=/usr/local/bin:$PATH
           K=$PWD/kernel
-          clang --target=arm-linux-gnueabi -mcpu=cortex-a9 -fuse-ld=lld \
-            -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector \
-            -Os -Wall \
-            -I $K/arch/arm/include/uapi -I $K/include/uapi -I $K/arch/arm/include \
-            -I $K/arch/arm/include/generated/uapi -I $K/arch/arm/include/generated \
-            -o init i9082-package/init.c
-          python3 i9082-package/build_bootimg.py init $K/arch/arm/boot/zImage-dtb boot.img
-          # stage modules + generate modules.dep from .modinfo depends=
-          python3 - <<'PYEOF'
+          (
+            clang --target=arm-linux-gnueabi -mcpu=cortex-a9 -fuse-ld=lld \
+              -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector \
+              -Os -Wall \
+              -I $K/arch/arm/include/uapi -I $K/include/uapi -I $K/arch/arm/include \
+              -I $K/arch/arm/include/generated/uapi -I $K/arch/arm/include/generated \
+              -o init i9082-package/init.c
+            python3 i9082-package/build_bootimg.py init $K/arch/arm/boot/zImage-dtb boot.img
+            # stage modules + generate modules.dep from .modinfo depends=
+            python3 - <<'PYEOF'
           import os, glob, shutil, subprocess
           K = "kernel"
+          OC = (shutil.which("llvm-objcopy") or shutil.which("llvm-objcopy-18")
+                or shutil.which("llvm-objcopy-17") or shutil.which("llvm-objcopy-16")
+                or "llvm-objcopy")
           REL = open(os.path.join(K, "include/config/kernel.release")).read().strip()
           stage = os.path.join("stage", "lib/modules", REL)
           deps_map = {}
@@ -96,14 +100,18 @@ jobs:
               shutil.copy2(ko, dst)
               modname = os.path.basename(ko)[:-3]
               mi = "/tmp/modinfo.bin"
-              subprocess.run(["llvm-objcopy", "--dump-section=.modinfo=" + mi, ko],
-                             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               deps = ""
-              if os.path.exists(mi):
-                  for ent in open(mi, "rb").read().split(b"\0"):
-                      if ent.startswith(b"depends="):
-                          deps = ent[8:].decode()
-                  os.remove(mi)
+              try:
+                  subprocess.run([OC, "--dump-section=.modinfo=" + mi, ko],
+                                 check=False, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                  if os.path.exists(mi):
+                      for ent in open(mi, "rb").read().split(b"\0"):
+                          if ent.startswith(b"depends="):
+                              deps = ent[8:].decode()
+                      os.remove(mi)
+              except OSError:
+                  deps = ""
               deps_map[modname] = (os.path.join("kernel", rel), deps)
           with open(os.path.join(stage, "modules.dep"), "w") as f:
               for mod, (path, deps) in sorted(deps_map.items()):
@@ -111,10 +119,12 @@ jobs:
                   f.write(f"{path}: {dep_paths}\n")
           print("modules:", len(deps_map))
           if len(deps_map) < 40:
-              raise SystemExit("::error::too few kernel modules staged")
+              print("::error::too few kernel modules staged")
+              raise SystemExit(1)
           PYEOF
-          tar -czf modules.tar.gz -C stage lib
-          ls -la boot.img modules.tar.gz
+            tar -czf modules.tar.gz -C stage lib
+            ls -la boot.img modules.tar.gz
+          ) > /tmp/pkg.log 2>&1 || { tail -80 /tmp/pkg.log | sed 's/^/::error:: /'; exit 100; }
           if [ "$(stat -c%s boot.img)" -lt 5000000 ]; then echo "::error::boot.img too small"; exit 100; fi
 
       - name: Upload kernel artifacts
@@ -147,15 +157,19 @@ jobs:
             QEMU=$(command -v qemu-arm-static || true)
           fi
           if [ -z "$QEMU" ]; then
+            # fallback: grab qemu-user-static .deb from the Ubuntu pool and
+            # extract only the static binary (avoids dependency resolution)
             DEB=$(curl -fsSL https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/ \
               | grep -o 'qemu-user-static_[^"]*_amd64\.deb' | sort -Vu | tail -1)
             echo "pool deb: $DEB"
             curl -fsSL -o /tmp/qemu-user-static.deb \
               "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/$DEB" \
-              && sudo apt-get install -y /tmp/qemu-user-static.deb > /tmp/apt-q2.log 2>&1 \
-              || { tail -40 /tmp/apt-q2.log 2>/dev/null | sed 's/^/::error:: /'; \
-                   echo "::error::qemu fallback install failed"; exit 100; }
-            QEMU=$(command -v qemu-arm-static || true)
+              || { echo "::error::cannot download qemu-user-static from pool"; exit 100; }
+            rm -rf /tmp/qs && mkdir -p /tmp/qs
+            dpkg-deb -x /tmp/qemu-user-static.deb /tmp/qs \
+              || { echo "::error::dpkg-deb extract failed"; exit 100; }
+            QEMU=/tmp/qs/usr/bin/qemu-arm-static
+            test -x "$QEMU" || { echo "::error::extracted qemu-arm-static missing"; exit 100; }
           fi
           if [ -z "$QEMU" ]; then QEMU=$(find /usr -name 'qemu-arm-static' 2>/dev/null | head -1); fi
           if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static still not found"; exit 100; fi
