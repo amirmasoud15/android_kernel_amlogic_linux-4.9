@@ -1,0 +1,86 @@
+name: Debian rootfs release
+
+# Builds a CLEAN Debian 12 (bookworm) armhf rootfs with an XFCE desktop
+# for the Samsung Galaxy Grand Duos GT-I9082, then publishes it as
+# part-files (<100 MB) on a draft GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish rootfs parts"
+        required: false
+        default: "debian12-i9082-v1"
+  push:
+    branches:
+      - arena/c934b159-android-kernel-amlogic-linux-4
+    paths:
+      - .github/workflows/debian-rootfs-release.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Install tooling (debootstrap + qemu for armhf chroot)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            debootstrap qemu-user-static binfmt-support
+
+      - name: debootstrap bookworm armhf (clean base)
+        run: |
+          sudo debootstrap --arch=armhf --variant=minbase bookworm \
+            rootfs http://deb.debian.org/debian
+
+      - name: Install XFCE desktop + device packages
+        run: |
+          sudo cp /etc/resolv.conf rootfs/etc/resolv.conf
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo mount -t proc proc rootfs/proc
+          sudo mount -t sysfs sys rootfs/sys
+          sudo mount --bind /dev rootfs/dev
+          sudo mount --bind /dev/pts rootfs/dev/pts
+          sudo chroot rootfs /bin/bash -c '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y \
+              sudo passwd kmod network-manager locales console-setup \
+              firmware-brcm80211 task-xfce-desktop
+            echo debian-i9082 > /etc/hostname
+            printf "127.0.0.1\tlocalhost\ndebian-i9082\n" > /etc/hosts
+            useradd -m -s /bin/bash -G sudo,audio,video,plugdev,netdev debian
+            echo "debian:debian" | chpasswd
+            ln -sf /usr/share/zoneinfo/Asia/Tehran /etc/localtime
+            systemctl set-default graphical.target
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+          '
+          sudo umount rootfs/dev/pts || true
+          sudo umount rootfs/dev
+          sudo umount rootfs/sys
+          sudo umount rootfs/proc
+
+      - name: Pack and split (90 MB parts)
+        run: |
+          sudo tar -C rootfs -czf rootfs.tar.gz .
+          sudo chown "$(id -u):$(id -g)" rootfs.tar.gz
+          mkdir -p parts
+          split -b 90m rootfs.tar.gz parts/rootfs.tar.gz.
+          ls -lah parts/
+
+      - name: Publish draft release with rootfs parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag || 'debian12-i9082-v1' }}"
+          R="${{ github.repository }}"
+          gh release create "$TAG" -R "$R" --draft \
+            --title "Debian 12 Desktop (armhf) for GT-I9082" \
+            --notes "Clean debootstrap bookworm + XFCE rootfs built by CI. Kernel zip, boot.img and modules are attached to this release as well." \
+            || true
+          gh release upload "$TAG" -R "$R" parts/* --clobber
