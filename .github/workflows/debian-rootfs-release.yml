@@ -81,8 +81,8 @@ jobs:
               -Os -Wall \
               -I $K/arch/arm/include/uapi -I $K/include/uapi -I $K/arch/arm/include \
               -I $K/arch/arm/include/generated/uapi -I $K/arch/arm/include/generated \
-              -o init i9082-package/init.c
-            python3 i9082-package/build_bootimg.py init $K/arch/arm/boot/zImage-dtb boot.img
+              -o init-arm i9082-package/init.c
+            python3 i9082-package/build_bootimg.py init-arm $K/arch/arm/boot/zImage-dtb boot.img
             # stage modules + generate modules.dep from .modinfo depends=
             python3 - <<'PYEOF'
           import os, glob, shutil, subprocess
@@ -159,12 +159,23 @@ jobs:
           if [ -z "$QEMU" ]; then
             # fallback: grab qemu-user-static .deb from the Ubuntu pool and
             # extract only the static binary (avoids dependency resolution)
-            DEB=$(curl -fsSL https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/ \
-              | grep -o 'qemu-user-static_[^"]*_amd64\.deb' | sort -Vu | tail -1)
-            echo "pool deb: $DEB"
-            curl -fsSL -o /tmp/qemu-user-static.deb \
-              "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/$DEB" \
-              || { echo "::error::cannot download qemu-user-static from pool"; exit 100; }
+            DEB=""; BASE=""
+            for U in \
+              "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu" \
+              "https://archive.ubuntu.com/ubuntu/pool/main/q/qemu" \
+              "http://security.ubuntu.com/ubuntu/pool/main/q/qemu" \
+              "http://security.ubuntu.com/ubuntu/pool/universe/q/qemu"; do
+              curl -fsSL --retry 3 "$U/" -o /tmp/pool.html || true
+              DEB=$(grep -o 'qemu-user-static_[^"]*_amd64\.deb' /tmp/pool.html 2>/dev/null \
+                    | sort -Vu | tail -1 || true)
+              if [ -n "$DEB" ]; then BASE="$U"; echo "found $DEB in $U"; break; fi
+            done
+            if [ -z "$DEB" ]; then
+              echo "::error::qemu-user-static deb not found in any Ubuntu pool"
+              exit 100
+            fi
+            curl -fsSL --retry 3 -o /tmp/qemu-user-static.deb "$BASE/$DEB" \
+              || { echo "::error::qemu-user-static download failed"; exit 100; }
             rm -rf /tmp/qs && mkdir -p /tmp/qs
             dpkg-deb -x /tmp/qemu-user-static.deb /tmp/qs \
               || { echo "::error::dpkg-deb extract failed"; exit 100; }
