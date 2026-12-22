@@ -1,14 +1,14 @@
 name: Debian rootfs release
 
-# Builds a CLEAN Debian 12 (bookworm) armhf rootfs with an XFCE desktop
-# for the Samsung Galaxy Grand Duos GT-I9082, then publishes it as
-# part-files (<100 MB) on a draft GitHub Release.
+# Builds a CLEAN Debian 12 (bookworm) armhf rootfs with an XFCE desktop,
+# builds the pinned 6.12.121 kernel with the Debian boot logo, assembles
+# the TWRP-flashable zip and publishes everything on a GitHub Release.
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish rootfs parts"
+        description: "Release tag to publish to"
         required: false
         default: "debian12-i9082-v1"
   push:
@@ -16,30 +16,155 @@ on:
       - arena/c934b159-android-kernel-amlogic-linux-4
     paths:
       - .github/workflows/debian-rootfs-release.yml
+      - i9082-package/**
 
 permissions:
   contents: write
 
+env:
+  KERNEL_REPO: zhafknight/android_kernel_samsung_BCM28155
+  KERNEL_SHA: e369d2554802f99ec357a4e8c9f68615c0ba8852
+  TAG: ${{ github.event.inputs.release_tag || 'debian12-i9082-v1' }}
+
 jobs:
-  build-rootfs:
+  # ------------------------------------------------------------------
+  kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 60
+    steps:
+      - name: Checkout package assets
+        uses: actions/checkout@v4
+
+      - name: Install build toolchain (clang 14 + ARM binutils)
+        run: |
+          set -euxo pipefail
+          for i in 1 2 3; do sudo apt-get update && break || sleep 20; done
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
+            clang-14 lld-14 llvm-14 gcc-arm-linux-gnueabi \
+            flex bison bc libssl-dev make rsync file python3 zip unzip \
+            > /tmp/apt-k.log 2>&1 || { tail -40 /tmp/apt-k.log | sed 's/^/::error:: /'; exit 100; }
+          for t in clang clang++ ld.lld lld llvm-ar llvm-nm llvm-objcopy \
+                   llvm-objdump llvm-readelf llvm-strip llvm-symbolizer; do
+            if [ -x "/usr/bin/$t-14" ]; then sudo ln -sf "/usr/bin/$t-14" "/usr/local/bin/$t"; fi
+          done
+          clang --version | head -1
+          ld.lld --version | head -1
+
+      - name: Checkout pinned kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: kernel
+
+      - name: Configure (logo + Debian options) and build zImage-dtb
+        run: |
+          set -euxo pipefail
+          cp i9082-package/logo_linux_clut224.ppm kernel/drivers/video/logo/logo_linux_clut224.ppm
+          cp i9082-package/i9082.config kernel/.config
+          cd kernel
+          export PATH=/usr/local/bin:$PATH
+          make ARCH=arm LLVM=1 LLVM_IAS=1 CROSS_COMPILE=arm-linux-gnueabi- olddefconfig
+          make ARCH=arm LLVM=1 LLVM_IAS=1 CROSS_COMPILE=arm-linux-gnueabi- \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-unknown-warning-option" \
+            -j"$(nproc)" zImage-dtb > /tmp/kbuild.log 2>&1 \
+            || { tail -60 /tmp/kbuild.log | sed 's/^/::error:: /'; exit 100; }
+          SZ=$(stat -c%s arch/arm/boot/zImage-dtb)
+          echo "zImage-dtb = $SZ bytes"
+          if [ "$SZ" -lt 4000000 ]; then echo "::error::zImage-dtb too small ($SZ)"; exit 100; fi
+
+      - name: Build init + boot.img + modules package
+        run: |
+          set -euxo pipefail
+          export PATH=/usr/local/bin:$PATH
+          K=$PWD/kernel
+          clang --target=arm-linux-gnueabi -mcpu=cortex-a9 -fuse-ld=lld \
+            -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector \
+            -Os -Wall \
+            -I $K/arch/arm/include/uapi -I $K/include/uapi -I $K/arch/arm/include \
+            -I $K/arch/arm/include/generated/uapi -I $K/arch/arm/include/generated \
+            -o init i9082-package/init.c
+          python3 i9082-package/build_bootimg.py init $K/arch/arm/boot/zImage-dtb boot.img
+          # stage modules + generate modules.dep from .modinfo depends=
+          python3 - <<'PYEOF'
+          import os, glob, shutil, subprocess
+          K = "kernel"
+          REL = open(os.path.join(K, "include/config/kernel.release")).read().strip()
+          stage = os.path.join("stage", "lib/modules", REL)
+          deps_map = {}
+          for ko in glob.glob(K + "/**/*.ko", recursive=True):
+              rel = os.path.relpath(ko, K)
+              dst = os.path.join(stage, "kernel", rel)
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              shutil.copy2(ko, dst)
+              modname = os.path.basename(ko)[:-3]
+              mi = "/tmp/modinfo.bin"
+              subprocess.run(["llvm-objcopy", "--dump-section=.modinfo=" + mi, ko],
+                             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              deps = ""
+              if os.path.exists(mi):
+                  for ent in open(mi, "rb").read().split(b"\0"):
+                      if ent.startswith(b"depends="):
+                          deps = ent[8:].decode()
+                  os.remove(mi)
+              deps_map[modname] = (os.path.join("kernel", rel), deps)
+          with open(os.path.join(stage, "modules.dep"), "w") as f:
+              for mod, (path, deps) in sorted(deps_map.items()):
+                  dep_paths = ",".join(deps_map[d][0] for d in deps.split(",") if d and d in deps_map)
+                  f.write(f"{path}: {dep_paths}\n")
+          print("modules:", len(deps_map))
+          if len(deps_map) < 40:
+              raise SystemExit("::error::too few kernel modules staged")
+          PYEOF
+          tar -czf modules.tar.gz -C stage lib
+          ls -la boot.img modules.tar.gz
+          if [ "$(stat -c%s boot.img)" -lt 5000000 ]; then echo "::error::boot.img too small"; exit 100; fi
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-parts
+          path: |
+            boot.img
+            modules.tar.gz
+            kernel/arch/arm/boot/zImage-dtb
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  rootfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Install tooling (debootstrap + qemu for armhf chroot)
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            debootstrap qemu-user-static binfmt-support
+          set -euxo pipefail
+          for i in 1 2 3; do sudo apt-get update && break || sleep 20; done
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
+            debootstrap binfmt-support > /tmp/apt-r.log 2>&1 \
+            || { tail -40 /tmp/apt-r.log | sed 's/^/::error:: /'; exit 100; }
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
+            qemu-user-static > /tmp/apt-q1.log 2>&1 \
+            || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
+                 qemu-user-binfmt > /tmp/apt-q2.log 2>&1 \
+            || { tail -40 /tmp/apt-q1.log /tmp/apt-q2.log 2>/dev/null | sed 's/^/::error:: /'; exit 100; }
+          QEMU=$(command -v qemu-arm-static || true)
+          if [ -z "$QEMU" ]; then QEMU=$(find /usr -name 'qemu-arm-static' 2>/dev/null | head -1); fi
+          if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static not found"; exit 100; fi
+          echo "QEMU=$QEMU" >> "$GITHUB_ENV"
+          sudo update-binfmt --enable qemu-arm 2>/dev/null || true
 
       - name: debootstrap bookworm armhf (clean base)
         run: |
+          set -euxo pipefail
           sudo debootstrap --arch=armhf --variant=minbase bookworm \
-            rootfs http://deb.debian.org/debian
+            rootfs http://deb.debian.org/debian > /tmp/debootstrap.log 2>&1 \
+            || { tail -40 /tmp/debootstrap.log | sed 's/^/::error:: /'; exit 100; }
 
       - name: Install XFCE desktop + device packages
         run: |
+          set -euxo pipefail
           sudo cp /etc/resolv.conf rootfs/etc/resolv.conf
-          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo cp "$QEMU" rootfs/usr/bin/qemu-arm-static
           sudo mount -t proc proc rootfs/proc
           sudo mount -t sysfs sys rootfs/sys
           sudo mount --bind /dev rootfs/dev
@@ -59,7 +184,8 @@ jobs:
             systemctl set-default graphical.target
             apt-get clean
             rm -rf /var/lib/apt/lists/*
-          '
+          ' > /tmp/chroot.log 2>&1 \
+          || { tail -60 /tmp/chroot.log | sed 's/^/::error:: /'; exit 100; }
           sudo umount rootfs/dev/pts || true
           sudo umount rootfs/dev
           sudo umount rootfs/sys
@@ -67,20 +193,75 @@ jobs:
 
       - name: Pack and split (90 MB parts)
         run: |
+          set -euxo pipefail
           sudo tar -C rootfs -czf rootfs.tar.gz .
           sudo chown "$(id -u):$(id -g)" rootfs.tar.gz
           mkdir -p parts
           split -b 90m rootfs.tar.gz parts/rootfs.tar.gz.
           ls -lah parts/
 
-      - name: Publish draft release with rootfs parts
+      - name: Upload rootfs artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-parts
+          path: parts/rootfs.tar.gz.*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  package:
+    needs: [kernel, rootfs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout package assets
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-parts
+          path: kp
+
+      - name: Download rootfs parts
+        uses: actions/download-artifact@v4
+        with:
+          name: rootfs-parts
+          path: rp
+
+      - name: Assemble TWRP zip
+        run: |
+          set -euxo pipefail
+          mkdir -p pkg/META-INF/com/google/android pkg/rootfs
+          cp i9082-package/update-binary pkg/META-INF/com/google/android/
+          cp i9082-package/updater-script pkg/META-INF/com/google/android/
+          chmod +x pkg/META-INF/com/google/android/update-binary
+          cp kp/boot.img pkg/
+          cp kp/modules.tar.gz pkg/
+          find kp -name 'zImage-dtb' -exec cp {} pkg/ \;
+          test -f pkg/zImage-dtb || { echo "::error::zImage-dtb missing from artifact"; exit 100; }
+          cp rp/rootfs.tar.gz.* pkg/rootfs/
+          cp i9082-package/INSTALL-fa.txt pkg/
+          cp i9082-package/README-ROOTFS.txt pkg/rootfs/
+          ls -la pkg pkg/rootfs
+          (cd pkg && zip -r9 ../Debian12-Desktop-i9082-6.12.121.zip .)
+          unzip -l Debian12-Desktop-i9082-6.12.121.zip | grep -E \
+            "boot.img|modules.tar.gz|rootfs.tar.gz.aa|update-binary|INSTALL-fa" \
+            || { echo "::error::zip contents missing"; exit 100; }
+
+      - name: Publish release with everything
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event.inputs.release_tag || 'debian12-i9082-v1' }}"
+          set -euxo pipefail
           R="${{ github.repository }}"
           gh release create "$TAG" -R "$R" --draft \
-            --title "Debian 12 Desktop (armhf) for GT-I9082" \
-            --notes "Clean debootstrap bookworm + XFCE rootfs built by CI. Kernel zip, boot.img and modules are attached to this release as well." \
+            --title "Debian 12 Desktop + Linux 6.12.121 for GT-I9082" \
+            --notes "TWRP-flashable package: Debian 12 bookworm armhf (XFCE) + Linux 6.12.121 kernel with Debian boot logo. Rootfs built clean by CI (debootstrap). Login: debian / debian" \
             || true
-          gh release upload "$TAG" -R "$R" parts/* --clobber
+          gh release upload "$TAG" -R "$R" --clobber \
+            Debian12-Desktop-i9082-6.12.121.zip \
+            pkg/boot.img pkg/modules.tar.gz pkg/zImage-dtb \
+            rp/rootfs.tar.gz.* i9082-package/INSTALL-fa.txt
+          gh release edit "$TAG" -R "$R" --draft=false
+          echo "## Release published" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$R/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

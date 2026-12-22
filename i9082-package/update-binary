@@ -1,0 +1,89 @@
+#!/sbin/sh
+# TWRP flashable installer
+# Debian 12 Desktop + Linux 6.12.121 for Samsung Galaxy Grand Duos GT-I9082
+# (baffin / BCM28155) - zImage-dtb + Debian boot logo + rootfs + modules
+#
+# Arguments passed by TWRP: $1 = API version, $2 = OUTFD, $3 = zip path
+
+OUTFD=$2
+ZIPFILE=$3
+
+ui_print() {
+  echo "ui_print $1" > /proc/self/fd/$OUTFD
+  echo "ui_print" > /proc/self/fd/$OUTFD
+}
+
+abort() {
+  ui_print "! ERROR: $1"
+  ui_print "! Installation aborted."
+  exit 1
+}
+
+ui_print "==========================================="
+ui_print " Debian 12 Desktop + Linux 6.12.121"
+ui_print " for Samsung Galaxy Grand Duos GT-I9082"
+ui_print "==========================================="
+
+TMP=/tmp/debian_i9082
+rm -rf $TMP
+mkdir -p $TMP
+unzip -o "$ZIPFILE" -d $TMP > /dev/null 2>&1 || abort "cannot unzip package"
+
+# ---------- 0. backup current boot ----------
+BOOT=""
+for p in /dev/block/by-name/boot \
+         /dev/block/bootdevice/by-name/boot \
+         /dev/block/platform/*/by-name/boot \
+         /dev/block/platform/*/*/by-name/boot; do
+  if [ -e "$p" ]; then BOOT="$p"; break; fi
+done
+[ -z "$BOOT" ] && abort "boot partition not found"
+
+BKDIR=""
+if [ -d /external_sd ]; then BKDIR=/external_sd
+elif [ -d /sdcard ]; then BKDIR=/sdcard
+elif [ -d /data ]; then BKDIR=/data
+fi
+if [ -n "$BKDIR" ] && [ ! -f "$BKDIR/boot-backup-i9082.img" ]; then
+  ui_print "- backing up original boot -> $BKDIR/boot-backup-i9082.img"
+  dd if=$BOOT of=$BKDIR/boot-backup-i9082.img 2>/dev/null
+  sync
+fi
+
+# ---------- 1. flash kernel boot.img (logo + init) ----------
+ui_print "- boot partition: $BOOT"
+[ -f $TMP/boot.img ] || abort "boot.img missing in zip"
+ui_print "- flashing boot.img (kernel 6.12.121 + Debian logo)..."
+dd if=$TMP/boot.img of=$BOOT 2>/dev/null || abort "writing boot partition failed"
+sync
+ui_print "- kernel flashed OK"
+
+# ---------- 2. Debian rootfs ----------
+if ls $TMP/rootfs/rootfs.tar.gz.* > /dev/null 2>&1; then
+  ui_print "- installing Debian rootfs to /data/debian ..."
+  mount /data 2>/dev/null
+  [ -d /data ] || abort "/data partition not available"
+  mkdir -p /data/debian
+  cat $TMP/rootfs/rootfs.tar.gz.* | tar -xzf - -C /data/debian || abort "rootfs extraction failed"
+  touch /data/debian/.debian_root
+  ui_print "- rootfs installed (marker .debian_root written)"
+else
+  ui_print "- rootfs parts NOT present in this zip."
+  ui_print "  The kernel will boot to a waiting screen."
+  ui_print "  Rebuild the zip with rootfs parts to install Debian."
+fi
+
+# ---------- 3. kernel modules ----------
+if [ -f $TMP/modules.tar.gz ]; then
+  if [ -d /data/debian ] || mkdir -p /data/debian 2>/dev/null; then
+    tar -xzf $TMP/modules.tar.gz -C /data/debian 2>/dev/null \
+      && ui_print "- kernel modules installed to /data/debian/lib/modules"
+  fi
+fi
+
+ui_print "==========================================="
+ui_print " Installation finished"
+ui_print " - Reboot > System to start Debian"
+ui_print " - Backup (if made): boot-backup-i9082.img"
+ui_print "==========================================="
+exit 0
