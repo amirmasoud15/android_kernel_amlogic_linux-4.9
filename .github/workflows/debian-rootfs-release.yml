@@ -156,6 +156,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Checkout package assets
+        uses: actions/checkout@v4
+
       - name: Install tooling (debootstrap + qemu for armhf chroot)
         run: |
           set -euxo pipefail
@@ -190,8 +193,9 @@ jobs:
       - name: debootstrap bookworm armhf (clean base)
         run: |
           set -euxo pipefail
-          sudo debootstrap --arch=armhf --variant=minbase bookworm \
-            rootfs http://deb.debian.org/debian > /tmp/debootstrap.log 2>&1 \
+          sudo debootstrap --arch=armhf --variant=minbase \
+            --components=main,contrib,non-free,non-free-firmware \
+            bookworm rootfs http://deb.debian.org/debian > /tmp/debootstrap.log 2>&1 \
             || { echo "::error::debootstrap failed, log tail:"; \
                  tail -8 /tmp/debootstrap.log | sed 's/^/::error:: /'; exit 100; }
 
