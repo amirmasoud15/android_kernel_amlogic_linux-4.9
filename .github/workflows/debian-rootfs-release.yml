@@ -24,7 +24,6 @@ permissions:
 env:
   KERNEL_REPO: zhafknight/android_kernel_samsung_BCM28155
   KERNEL_SHA: e369d2554802f99ec357a4e8c9f68615c0ba8852
-  TAG: ${{ github.event.inputs.release_tag || 'debian12-i9082-v1' }}
 
 jobs:
   # ------------------------------------------------------------------
@@ -151,25 +150,17 @@ jobs:
             || { tail -40 /tmp/apt-r.log | sed 's/^/::error:: /'; exit 100; }
           QEMU=$(command -v qemu-arm-static || true)
           if [ -z "$QEMU" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=3 \
-              qemu-user-static > /tmp/apt-q1.log 2>&1 \
-              || echo "::error::apt install of qemu-user-static failed, trying Ubuntu pool"
-            QEMU=$(command -v qemu-arm-static || true)
-          fi
-          if [ -z "$QEMU" ]; then
-            # fallback: apt-get download has no dependency resolution, so this
-            # works even when apt cannot install the package; extract the
-            # static binary straight from the .deb
-            (cd /tmp && apt-get download qemu-user-static) > /tmp/qdl.log 2>&1 \
-              || { tail -10 /tmp/qdl.log | sed 's/^/::error:: /'; \
-                   echo "::error::apt-get download qemu-user-static failed"; exit 100; }
-            DEB=$(ls /tmp/qemu-user-static_*.deb 2>/dev/null | head -1)
-            if [ -z "$DEB" ]; then echo "::error::downloaded deb not found"; exit 100; fi
-            rm -rf /tmp/qs && mkdir -p /tmp/qs
-            dpkg-deb -x "$DEB" /tmp/qs \
-              || { echo "::error::dpkg-deb extract failed"; exit 100; }
-            QEMU=/tmp/qs/usr/bin/qemu-arm-static
-            test -x "$QEMU" || { echo "::error::extracted qemu-arm-static missing"; exit 100; }
+            # apt on this runner image cannot provide qemu-user-static;
+            # pull the static binaries from the multiarch docker image instead
+            docker pull multiarch/qemu-user-static:latest > /tmp/docker.log 2>&1 \
+              || { tail -15 /tmp/docker.log | sed 's/^/::error:: /'; exit 100; }
+            docker rm -f qms 2>/dev/null || true
+            docker create --name qms multiarch/qemu-user-static:latest /bin/true \
+              || { echo "::error::docker create failed"; exit 100; }
+            docker cp qms:/usr/bin/qemu-arm-static /tmp/qemu-arm-static \
+              || { echo "::error::docker cp qemu-arm-static failed"; exit 100; }
+            chmod +x /tmp/qemu-arm-static
+            QEMU=/tmp/qemu-arm-static
           fi
           if [ -z "$QEMU" ]; then QEMU=$(find /usr -name 'qemu-arm-static' 2>/dev/null | head -1); fi
           if [ -z "$QEMU" ]; then echo "::error::qemu-arm-static still not found"; exit 100; fi
@@ -275,20 +266,26 @@ jobs:
             "boot.img|modules.tar.gz|rootfs.tar.gz.aa|update-binary|INSTALL-fa" \
             || { echo "::error::zip contents missing"; exit 100; }
 
-      - name: Publish release with everything
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Commit package parts to branch (source for Google Drive upload)
         run: |
           set -euxo pipefail
-          R="${{ github.repository }}"
-          gh release create "$TAG" -R "$R" --draft \
-            --title "Debian 12 Desktop + Linux 6.12.121 for GT-I9082" \
-            --notes "TWRP-flashable package: Debian 12 bookworm armhf (XFCE) + Linux 6.12.121 kernel with Debian boot logo. Rootfs built clean by CI (debootstrap). Login: debian / debian" \
-            || true
-          gh release upload "$TAG" -R "$R" --clobber \
-            Debian12-Desktop-i9082-6.12.121.zip \
-            pkg/boot.img pkg/modules.tar.gz pkg/zImage-dtb \
-            rp/rootfs.tar.gz.* i9082-package/INSTALL-fa.txt
-          gh release edit "$TAG" -R "$R" --draft=false
-          echo "## Release published" >> "$GITHUB_STEP_SUMMARY"
-          echo "https://github.com/$R/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          BR="${{ github.ref_name }}"
+          rm -rf ci-artifacts
+          mkdir -p ci-artifacts
+          split -b 95m Debian12-Desktop-i9082-6.12.121.zip \
+            ci-artifacts/Debian12-Desktop-i9082-6.12.121.zip.part-
+          cp pkg/boot.img ci-artifacts/
+          cp i9082-package/INSTALL-fa.txt ci-artifacts/
+          ls -la ci-artifacts
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "$BR" || true
+          git add ci-artifacts
+          if git diff --cached --quiet; then
+            echo "Artifacts unchanged; nothing to commit."
+          else
+            git commit -m "ci artifacts: Debian12 desktop TWRP package parts"
+            git push origin "HEAD:refs/heads/$BR"
+          fi
+          echo "## Artifacts committed to branch $BR (for Drive delivery)" >> "$GITHUB_STEP_SUMMARY"
+          ls -la ci-artifacts >> "$GITHUB_STEP_SUMMARY"
