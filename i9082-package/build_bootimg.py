@@ -101,7 +101,7 @@ def main():
         ("mnt", b"", 0o040755, 0),
     ]
     ramdisk = cpio_newc(entries)
-    with open("/home/user/i9082-work/boot/initramfs.cpio", "wb") as f:
+    with open("initramfs.cpio", "wb") as f:
         f.write(ramdisk)
     print(f"initramfs.cpio: {len(ramdisk)} bytes (init={len(init_data)})")
 

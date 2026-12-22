@@ -124,7 +124,7 @@ jobs:
           PYEOF
             tar -czf modules.tar.gz -C stage lib
             ls -la boot.img modules.tar.gz
-          ) > /tmp/pkg.log 2>&1 || { tail -80 /tmp/pkg.log | sed 's/^/::error:: /'; exit 100; }
+          ) > /tmp/pkg.log 2>&1 || { echo "::error::packaging step failed, log tail:"; tail -6 /tmp/pkg.log | sed 's/^/::error:: /'; exit 100; }
           if [ "$(stat -c%s boot.img)" -lt 5000000 ]; then echo "::error::boot.img too small"; exit 100; fi
 
       - name: Upload kernel artifacts
@@ -157,27 +157,16 @@ jobs:
             QEMU=$(command -v qemu-arm-static || true)
           fi
           if [ -z "$QEMU" ]; then
-            # fallback: grab qemu-user-static .deb from the Ubuntu pool and
-            # extract only the static binary (avoids dependency resolution)
-            DEB=""; BASE=""
-            for U in \
-              "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu" \
-              "https://archive.ubuntu.com/ubuntu/pool/main/q/qemu" \
-              "http://security.ubuntu.com/ubuntu/pool/main/q/qemu" \
-              "http://security.ubuntu.com/ubuntu/pool/universe/q/qemu"; do
-              curl -fsSL --retry 3 "$U/" -o /tmp/pool.html || true
-              DEB=$(grep -o 'qemu-user-static_[^"]*_amd64\.deb' /tmp/pool.html 2>/dev/null \
-                    | sort -Vu | tail -1 || true)
-              if [ -n "$DEB" ]; then BASE="$U"; echo "found $DEB in $U"; break; fi
-            done
-            if [ -z "$DEB" ]; then
-              echo "::error::qemu-user-static deb not found in any Ubuntu pool"
-              exit 100
-            fi
-            curl -fsSL --retry 3 -o /tmp/qemu-user-static.deb "$BASE/$DEB" \
-              || { echo "::error::qemu-user-static download failed"; exit 100; }
+            # fallback: apt-get download has no dependency resolution, so this
+            # works even when apt cannot install the package; extract the
+            # static binary straight from the .deb
+            (cd /tmp && apt-get download qemu-user-static) > /tmp/qdl.log 2>&1 \
+              || { tail -10 /tmp/qdl.log | sed 's/^/::error:: /'; \
+                   echo "::error::apt-get download qemu-user-static failed"; exit 100; }
+            DEB=$(ls /tmp/qemu-user-static_*.deb 2>/dev/null | head -1)
+            if [ -z "$DEB" ]; then echo "::error::downloaded deb not found"; exit 100; fi
             rm -rf /tmp/qs && mkdir -p /tmp/qs
-            dpkg-deb -x /tmp/qemu-user-static.deb /tmp/qs \
+            dpkg-deb -x "$DEB" /tmp/qs \
               || { echo "::error::dpkg-deb extract failed"; exit 100; }
             QEMU=/tmp/qs/usr/bin/qemu-arm-static
             test -x "$QEMU" || { echo "::error::extracted qemu-arm-static missing"; exit 100; }
